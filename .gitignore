@@ -1,0 +1,24 @@
+# Dependencies, app bundles, test runs, Wine prefixes and packages
+/build/
+
+# Local compiler and editor output
+/.cache/
+/.vs/
+/compile_commands.json
+*.o
+*.obj
+*.pdb
+*.dSYM/
+*.exe
+*.dll
+__pycache__/
+*.pyc
+
+# Local settings and diagnostics
+.env
+.env.*
+!.env.example
+*.log
+*.dmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,14 @@
+WASAPI initializes COM on mpv's playback thread. With gapless audio the
+last AO survives playback and mp_destroy would release it on the caller's
+thread. Close it before joining the playback thread, as on normal idle.
+--- a/player/client.c
++++ b/player/client.c
+@@ -602,6 +602,8 @@
+ 
+     if (mpctx->initialized)
+         mp_play_files(mpctx);
++    if (mpctx->ao)
++        uninit_audio_out(mpctx);
+ 
+     // This actually waits until all clients are gone before actually
+     // destroying mpctx. Actual destruction is done by whatever destroys

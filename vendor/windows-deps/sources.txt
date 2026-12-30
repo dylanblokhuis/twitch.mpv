@@ -1,0 +1,4 @@
+# sha256  url
+# Windows-only additions to vendor/deps/sources.txt. NASM is a build-time tool for
+# the FFmpeg and libass x86 assembly; its hash matches the one Homebrew publishes.
+87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d  https://www.nasm.us/pub/nasm/releasebuilds/3.02/nasm-3.02.tar.xz

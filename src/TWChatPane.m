@@ -1,0 +1,361 @@
+#import "TWChatPane.h"
+#import "TWChatRow.h"
+#import <QuartzCore/QuartzCore.h>
+
+static const CGFloat kHeaderHeight = 58;
+static const NSUInteger kHistoryLimit = 350;
+
+@interface TWTranscript : NSView
+@property (nonatomic) NSMutableArray<TWChatRow *> *rows;
+@property (nonatomic) TWEmotes *emotes;
+@property (nonatomic) BOOL animate;
+- (void)enumerateIn:(NSRect)area block:(void (^)(TWChatRow *))block;
+@end
+
+@implementation TWTranscript
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)isOpaque { return YES; }
+
+- (void)enumerateIn:(NSRect)area block:(void (^)(TWChatRow *))block {
+    NSUInteger lo = 0, hi = _rows.count;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi - lo) / 2;
+        TWChatRow *row = _rows[mid];
+        if (row.top + row.height <= NSMinY(area)) lo = mid + 1;
+        else hi = mid;
+    }
+    for (NSUInteger i = lo; i < _rows.count && _rows[i].top < NSMaxY(area); ++i) block(_rows[i]);
+}
+
+- (void)drawRect:(NSRect)dirty {
+    [TWColor(0x121216) setFill];
+    NSRectFill(dirty);
+    NSTimeInterval time = _animate ? CACurrentMediaTime() : 0;
+    // AppKit may draw a strip just beyond the viewport during momentum scrolling.
+    [self enumerateIn:dirty block:^(TWChatRow *row) {
+        [row drawInRect:dirty emotes:self.emotes atTime:time];
+    }];
+}
+
+- (TWChatRow *)rowAt:(NSPoint)point {
+    __block TWChatRow *hit = nil;
+    [self enumerateIn:NSMakeRect(point.x, point.y, 1, 0.1) block:^(TWChatRow *row) { hit = row; }];
+    return hit;
+}
+
+- (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)data {
+    TWChatRow *row = [self rowAt:point];
+    return [row emoteNameAtPoint:point];
+}
+
+- (NSMenu *)menuForEvent:(NSEvent *)event {
+    NSPoint pos = [self convertPoint:event.locationInWindow fromView:nil];
+    TWChatRow *row = [self rowAt:pos];
+    if (!row) return nil;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    NSMenuItem *copy = [menu addItemWithTitle:@"Copy Message" action:@selector(copyLine:) keyEquivalent:@""];
+    copy.target = self;
+    copy.representedObject = row.message.text;
+    NSString *name = [row emoteNameAtPoint:pos];
+    if (name.length) {
+        NSMenuItem *item = [menu addItemWithTitle:@"Copy Emote Name" action:@selector(copyLine:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = name;
+    }
+    return menu;
+}
+
+- (void)copyLine:(NSMenuItem *)item {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:item.representedObject forType:NSPasteboardTypeString];
+}
+
+@end
+
+@implementation TWChatPane {
+    TWChat *_chat;
+    TWTranscript *_document;
+    NSScrollView *_scroll;
+    NSTextField *_heading, *_status;
+    TWView *_border, *_rule;
+    TWButton *_collapseButton, *_jump, *_options;
+    NSMutableArray<TWChatRow *> *_incoming;
+    NSTimer *_batch, *_animation;
+    CGFloat _layoutWidth;
+    BOOL _following, _updating, _catalogChanged;
+    NSString *_connectionStatus;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.fill = TWColor(0x121216);
+    _following = YES;
+    _heading = TWLabel(@"Stream chat", 14, NSFontWeightSemibold, TWText());
+    [self addSubview:_heading];
+    _collapseButton = [TWButton button:@"sidebar.right" title:nil help:@"Hide chat (C)"
+                               target:self action:@selector(collapseChat:)];
+    [self addSubview:_collapseButton];
+    _options = [TWButton button:@"ellipsis" title:nil help:@"Chat options" target:self action:@selector(options:)];
+    [self addSubview:_options];
+    _border = [TWView new];
+    _border.fill = TWSeparator();
+    [self addSubview:_border];
+    _rule = [TWView new];
+    _rule.fill = TWSeparator();
+    [self addSubview:_rule];
+
+    _incoming = [NSMutableArray array];
+    _document = [TWTranscript new];
+    _document.animate = !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    _document.rows = [NSMutableArray array];
+    _document.accessibilityLabel = @"Chat messages";
+    _scroll = [NSScrollView new];
+    _scroll.drawsBackground = NO;
+    _scroll.horizontalScrollElasticity = NSScrollElasticityNone;
+    _scroll.hasVerticalScroller = YES;
+    _scroll.autohidesScrollers = YES;
+    _scroll.scrollerStyle = NSScrollerStyleOverlay;
+    _scroll.automaticallyAdjustsContentInsets = NO;
+    _scroll.contentInsets = NSEdgeInsetsMake(0, 0, 0, 0);
+    _scroll.documentView = _document;
+    [self addSubview:_scroll];
+    _scroll.contentView.postsBoundsChangedNotifications = YES;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(scrolled:)
+        name:NSViewBoundsDidChangeNotification object:_scroll.contentView];
+
+    _status = TWLabel(@"Connecting…", 13, NSFontWeightRegular, TWSecondary());
+    _status.alignment = NSTextAlignmentCenter;
+    _status.usesSingleLineMode = NO;
+    _status.lineBreakMode = NSLineBreakByWordWrapping;
+    [self addSubview:_status];
+    _jump = [TWButton button:@"arrow.down" title:@"Jump to latest" help:@"Resume live chat"
+                     target:self action:@selector(jumpToLatest:)];
+    _jump.style = TWPrimary;
+    _jump.hidden = YES;
+    _jump.symbolSize = 12;
+    [self addSubview:_jump];
+
+    _chat = [TWChat new];
+    __weak typeof(self) weakSelf = self;
+    _chat.onMessage = ^(TWChatMessage *message) { [weakSelf append:message]; };
+    _chat.onState = ^(NSString *status, BOOL connected) { [weakSelf setStatus:status connected:connected]; };
+    _chat.onRoomID = ^(NSString *roomID) { [weakSelf setChannel:roomID]; };
+    _chat.onClear = ^(NSString *user, NSString *message) { [weakSelf removeUser:user message:message]; };
+    return self;
+}
+
+- (void)layout {
+    [super layout];
+    CGFloat w = NSWidth(self.bounds), h = NSHeight(self.bounds);
+    _heading.frame = NSMakeRect(14, 19, MAX(0, w - 105), 20);
+    _options.frame = NSMakeRect(w - 83, 12, 34, 34);
+    _collapseButton.frame = NSMakeRect(w - 45, 12, 34, 34);
+    _border.frame = NSMakeRect(0, 0, 1, h);
+    _rule.frame = NSMakeRect(1, kHeaderHeight - 1, MAX(0, w - 1), 1);
+    _jump.frame = NSMakeRect(round((w - 150) / 2), h - 51, 150, 34);
+    _updating = YES;
+    CGFloat statusHeight = _connected || !_document.rows.count ? 0 : 44;
+    _scroll.frame = NSMakeRect(1, kHeaderHeight + statusHeight, MAX(0, w - 1),
+                               MAX(0, h - kHeaderHeight - statusHeight));
+    _status.frame = NSMakeRect(15, statusHeight ? kHeaderHeight + 4 : round((h + kHeaderHeight) / 2 - 12),
+                               MAX(0, w - 30), 40);
+    _updating = NO;
+    if (_active && w > 100) [self refresh];
+}
+
+- (NSUInteger)messageCount { return _document.rows.count + _incoming.count; }
+
+- (void)setStatus:(NSString *)status connected:(BOOL)connected {
+    _connected = connected;
+    _connectionStatus = [status copy];
+    _status.stringValue = connected ? @"Waiting for messages" : status;
+    _status.hidden = connected && _document.rows.count > 0;
+    self.needsLayout = YES;
+}
+
+- (void)joinLogin:(NSString *)login channelID:(NSString *)channelID {
+    [self disconnect];
+    [self setStatus:@"Connecting…" connected:NO];
+    if (!_document.emotes) {
+        _document.emotes = [TWEmotes new];
+        __weak typeof(self) weakSelf = self;
+        _document.emotes.onCatalogChanged = ^{ [weakSelf catalogChanged]; };
+        _document.emotes.onImageReady = ^(NSString *key) { [weakSelf imageReady]; };
+    }
+    [self setChannel:channelID];
+    [_chat join:login];
+}
+
+- (void)setChannel:(NSString *)channelID { [_document.emotes setChannelID:channelID]; }
+- (void)catalogChanged { _catalogChanged = YES; [self scheduleBatch]; }
+
+- (void)disconnect {
+    [_chat disconnect];
+    [_batch invalidate];
+    _batch = nil;
+    [_animation invalidate];
+    _animation = nil;
+    [_incoming removeAllObjects];
+    [_document.rows removeAllObjects];
+    _document.needsDisplay = YES;
+    _following = YES;
+    _jump.hidden = YES;
+    _connected = NO;
+}
+
+- (void)setActive:(BOOL)active {
+    if (_active == active) return;
+    _active = active;
+    [_animation invalidate];
+    _animation = nil;
+    if (_active) [self refresh];
+}
+
+- (void)append:(TWChatMessage *)message {
+    if (_incoming.count >= kHistoryLimit) [_incoming removeObjectAtIndex:0];
+    [_incoming addObject:[[TWChatRow alloc] initWithMessage:message]];
+    if (_following) [self scheduleBatch];
+}
+
+- (void)removeUser:(NSString *)user message:(NSString *)message {
+    for (NSMutableArray<TWChatRow *> *rows in @[_incoming, _document.rows]) {
+        if (!user && !message) { [rows removeAllObjects]; continue; }
+        [rows removeObjectsAtIndexes:[rows indexesOfObjectsPassingTest:^BOOL(TWChatRow *row, NSUInteger i, BOOL *stop) {
+            return [row.message.userID isEqual:user] || [row.message.messageID isEqual:message];
+        }]];
+    }
+    [self scheduleBatch];
+}
+
+- (void)scheduleBatch {
+    if (_batch || !_active) return;
+    __weak typeof(self) weakSelf = self;
+    _batch = [NSTimer scheduledTimerWithTimeInterval:0.04 repeats:NO block:^(NSTimer *timer) {
+        [weakSelf refresh];
+    }];
+}
+
+// Preserve the first visible message's offset when old history is evicted or
+// a late 7TV catalog changes line breaks. Only new rows normally need layout.
+- (void)refresh {
+    [_batch invalidate];
+    _batch = nil;
+    CGFloat width = _scroll.contentSize.width;
+    if (!_active || width < 100 || _updating) return;
+    _updating = YES;
+    NSMutableArray<TWChatRow *> *rows = _document.rows;
+    CGFloat y = NSMinY(_scroll.contentView.bounds);
+    __block TWChatRow *anchor = nil;
+    if (!_following) [_document enumerateIn:_scroll.contentView.bounds block:^(TWChatRow *row) {
+        if (!anchor) anchor = row;
+    }];
+    CGFloat offset = anchor ? y - anchor.top : 0;
+    BOOL hadRows = rows.count > 0;
+    // Keep the 350 visible-history rows stable until the reader catches up.
+    // New arrivals stay in their own, independently bounded queue.
+    if (_following || !rows.count) {
+        [rows addObjectsFromArray:_incoming];
+        [_incoming removeAllObjects];
+        if (rows.count > kHistoryLimit) [rows removeObjectsInRange:NSMakeRange(0, rows.count - kHistoryLimit)];
+    }
+    BOOL reflow = _layoutWidth != width || _catalogChanged;
+    _layoutWidth = width;
+    _catalogChanged = NO;
+    CGFloat height = 8;
+    for (TWChatRow *row in rows) {
+        if (!row.height || reflow) [row layoutAtWidth:width emotes:_document.emotes];
+        row.top = height;
+        height += row.height;
+    }
+    CGFloat viewport = _scroll.contentSize.height;
+    height = MAX(viewport, height + 8);
+    if (!NSEqualSizes(_document.frame.size,NSMakeSize(width,height))) {
+        [_document setFrameSize:NSMakeSize(width, height)];
+        [_document removeAllToolTips];
+        [_document addToolTipRect:_document.bounds owner:_document userData:NULL];
+    }
+    if (_following) y = height - viewport;
+    else if (anchor) y = [rows containsObject:anchor] ? anchor.top + offset : 0;
+    [_scroll.contentView scrollToPoint:NSMakePoint(0, MAX(0, MIN(y, height - viewport)))];
+    [_scroll reflectScrolledClipView:_scroll.contentView];
+    _following = NSMaxY(_scroll.contentView.bounds) >= height - 3;
+    _jump.hidden = _following;
+    _document.needsDisplay = YES;
+    _status.hidden = _connected && rows.count > 0;
+    if (hadRows != (rows.count > 0)) self.needsLayout = YES;
+    _updating = NO;
+    if (_following && _incoming.count) [self scheduleBatch];
+    [self scheduleAnimation];
+}
+
+- (void)scrolled:(NSNotification *)note {
+    if (_updating || !_active) return;
+    _following = NSMaxY(_scroll.contentView.bounds) >= NSHeight(_document.bounds) - 3;
+    _jump.hidden = _following;
+    if (_following && _incoming.count) [self scheduleBatch];
+    [self scheduleAnimation];
+}
+
+- (void)jumpToLatest:(id)sender {
+    _following = YES;
+    [self refresh];
+}
+
+- (void)imageReady {
+    if (!_active) return;
+    [_document setNeedsDisplayInRect:_scroll.contentView.bounds];
+    [self scheduleAnimation];
+}
+
+// One one-shot timer for the next visible animated frame. It goes away when
+// chat is hidden, the window is occluded or the visible emotes are static.
+- (void)scheduleAnimation {
+    [_animation invalidate];
+    _animation = nil;
+    if (!_active || !_document.animate) return;
+    NSTimeInterval now = CACurrentMediaTime();
+    __block NSTimeInterval next = INFINITY;
+    [_document enumerateIn:_scroll.contentView.bounds block:^(TWChatRow *row) {
+        NSTimeInterval delay = [row nextChangeAfter:now emotes:self->_document.emotes];
+        row.nextFrame = now + delay;
+        next = MIN(next, delay);
+    }];
+    if (!isfinite(next)) return;
+    __weak typeof(self) weakSelf = self;
+    _animation = [NSTimer timerWithTimeInterval:MAX(1.0 / 30.0, next) repeats:NO block:^(NSTimer *timer) {
+        [weakSelf animate];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_animation forMode:NSRunLoopCommonModes];
+}
+
+- (void)animate {
+    NSTimeInterval now = CACurrentMediaTime();
+    [_document enumerateIn:_scroll.contentView.bounds block:^(TWChatRow *row) {
+        if (row.nextFrame <= now + 0.001)
+            [self->_document setNeedsDisplayInRect:NSMakeRect(0, row.top, self->_layoutWidth, row.height)];
+    }];
+    [self scheduleAnimation];
+}
+
+- (void)collapseChat:(id)sender { if (self.collapse) self.collapse(); }
+
+- (void)options:(id)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Chat"];
+    NSMenuItem *motion = [menu addItemWithTitle:@"Animate Emotes" action:@selector(toggleAnimation:) keyEquivalent:@""];
+    motion.state = _document.animate ? NSControlStateValueOn : NSControlStateValueOff;
+    motion.target = self;
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(_options.bounds)) inView:_options];
+}
+
+- (void)toggleAnimation:(id)sender {
+    _document.animate = !_document.animate;
+    [self imageReady];
+}
+
+- (void)dealloc {
+    [_animation invalidate];
+    [_batch invalidate];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+@end

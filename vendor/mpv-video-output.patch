@@ -1,0 +1,30 @@
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -52,6 +52,7 @@
+ extern const struct vo_driver video_out_gpu;
+ extern const struct vo_driver video_out_gpu_next;
+ extern const struct vo_driver video_out_libmpv;
++extern const struct vo_driver video_out_twitch;
+ extern const struct vo_driver video_out_null;
+ extern const struct vo_driver video_out_image;
+ extern const struct vo_driver video_out_lavc;
+@@ -95,6 +96,7 @@
+ #if HAVE_X11
+     &video_out_x11,
+ #endif
++    &video_out_twitch,
+     &video_out_libmpv,
+     &video_out_null,
+ 
+--- a/meson.build
++++ b/meson.build
+@@ -873,6 +873,9 @@
+ if features['coreaudio']
+     dependencies += coreaudio
++    if not features['cocoa']
++        sources += files('osdep/utils-mac.c')
++    endif
+     sources += files('audio/out/ao_coreaudio.c',
+                      'audio/out/ao_coreaudio_exclusive.c',
+                      'audio/out/ao_coreaudio_properties.c')
+ endif
