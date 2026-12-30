@@ -9,7 +9,7 @@
 #include <string.h>
 #include <windowsx.h>
 
-enum { CHAT_READY = WM_APP + 10, ART_READY, ANIMATE = 1, RETRY_CATALOG, HISTORY = 350 };
+enum { CHAT_READY = WM_APP + 10, ART_READY, ANIMATE = 1, RETRY_CATALOG, HISTORY = 350, MAX_BADGES = 8 };
 enum style { NAME, TEXT, EMOTE, OVERLAY, RTL_TEXT };
 
 typedef struct {
@@ -18,6 +18,13 @@ typedef struct {
     tw_emote *emote;
 } run;
 
+// At least one is set. The vector icon stands in until the image is there.
+typedef struct {
+    tw_emote *emote;
+    ui_icon fallback;
+    const WCHAR *title; // goes with the icon
+} row_badge;
+
 typedef struct {
     tw_chat_event *event;
     run *runs;
@@ -25,8 +32,17 @@ typedef struct {
     int count, capacity, height, screen_y;
     ULONGLONG next_frame;
     COLORREF color;
-    ui_icon badge;
+    row_badge badges[MAX_BADGES];
+    int badge_count;
 } row;
+
+// An emote with the zero-width ones drawn on it, or a badge. Empty text for neither.
+typedef struct {
+    WCHAR text[256];
+    WCHAR copy[512]; // emote names as typed in chat, where messages have up to 500 characters
+    RECT target;
+    bool is_emote;
+} hit;
 
 typedef struct transcript {
     HWND hwnd;
@@ -48,6 +64,10 @@ typedef struct transcript {
     int pending_first, pending_count;
     bool connected, active, hover, over_jump, redraw;
     RECT close, jump;
+    POINT mouse;
+    bool has_mouse;
+    WCHAR tip[256]; // what is under the mouse; empty for nothing
+    RECT tip_target;
     WCHAR status[256];
     char login[26], room[32];
 } transcript;
@@ -60,7 +80,7 @@ static void clear_layout(row *r)
     free(r->text);
     r->runs = NULL;
     r->text = NULL;
-    r->count = r->capacity = r->height = 0;
+    r->count = r->capacity = r->height = r->badge_count = 0;
     r->screen_y = INT_MIN;
     r->next_frame = 0;
 }
@@ -144,20 +164,24 @@ static COLORREF name_color(const tw_chat_event *e)
     return RGB(r, g, b);
 }
 
-static ui_icon badge(const char *badges)
+static row_badge fallback_badge(const char *set, size_t length)
 {
-    if (strstr(badges, "broadcaster/")) return ICON_BROADCAST;
-    if (strstr(badges, "moderator/")) return ICON_MOD;
-    if (strstr(badges, "vip/")) return ICON_VIP;
-    if (strstr(badges, "subscriber/") || strstr(badges, "founder/")) return ICON_STAR;
-    return 0;
+    static const struct { const char *set; ui_icon icon; const WCHAR *title; } known[] = {
+        {"broadcaster",ICON_BROADCAST,L"Broadcaster"}, {"moderator",ICON_MOD,L"Moderator"},
+        {"lead_moderator",ICON_MOD,L"Lead Moderator"}, {"vip",ICON_VIP,L"VIP"},
+        {"subscriber",ICON_STAR,L"Subscriber"}, {"founder",ICON_STAR,L"Founder"},
+    };
+    for (size_t i = 0; i < COUNT(known); ++i)
+        if (strlen(known[i].set) == length && !memcmp(known[i].set,set,length))
+            return (row_badge){.fallback=known[i].icon, .title=known[i].title};
+    return (row_badge){0};
 }
 
 static void add_row(transcript *t, tw_chat_event *e)
 {
     if (t->count == HISTORY) drop_row(t, 0);
     row *r = at(t,t->count++);
-    *r = (row){.event=e, .color=name_color(e), .badge=badge(e->badges), .screen_y=INT_MIN};
+    *r = (row){.event=e, .color=name_color(e), .screen_y=INT_MIN};
 }
 
 static void latest(transcript *t)
@@ -336,6 +360,31 @@ static void add_emote(layout *a, tw_emote *emote, int start, int length)
     }
 }
 
+// The catalogs can arrive after the message, so this runs on every layout.
+static void add_badges(layout *a)
+{
+    transcript *t = a->t;
+    row *r = a->r;
+    r->badge_count = 0;
+    for (const char *s = a->r->event->badges; *s && r->badge_count < MAX_BADGES;) {
+        size_t length = strcspn(s, ","), set = strcspn(s, "/,");
+        const char *start = s;
+        s += length + (s[length] == ',');
+        char token[129];
+        if (!set || set+1 >= length || length >= sizeof(token)) continue;
+        memcpy(token, start, length);
+        token[length] = 0;
+        if (strchr(token+set+1, '/')) continue;
+        row_badge b = fallback_badge(token, set);
+        if (t->emotes) b.emote = tw_emotes_badge(t->emotes, token);
+        if (!b.emote && !b.fallback) continue;
+        if (a->x + DIP(22) > a->right - DIP(60)) break; // leave room for the name
+        r->badges[r->badge_count++] = b;
+        a->x += DIP(21);
+    }
+    if (r->badge_count) a->x += DIP(2);
+}
+
 static int row_height(transcript *t, HDC dc, int i)
 {
     row *r = at(t,i);
@@ -348,7 +397,7 @@ static int row_height(transcript *t, HDC dc, int i)
     if (!r->text) return DIP(22);
     layout a = {.t=t, .r=r, .dc=dc, .x=t->padding, .right=t->w-t->padding, .prev_emote=-1,
                 .normal=DIP(21), .line=DIP(21), .space=ui_measure(dc, t->normal, L" "), .image=DIP(28)};
-    if (r->badge) a.x += DIP(20);
+    add_badges(&a);
     a.used = MultiByteToWideChar(CP_UTF8, 0, e->name, (int)strlen(e->name), r->text, cap);
     if (!e->action) r->text[a.used++] = L':';
     add_text(&a, 0, a.used, NAME);
@@ -429,32 +478,54 @@ static bool paint_image(transcript *t, HDC dest, RECT target, tw_frame f)
                       0, 0, f.width, f.height, (BLENDFUNCTION){AC_SRC_OVER, 0, 255, AC_SRC_ALPHA});
 }
 
-static void paint_badge(transcript *t, HDC dc, row *r, int y)
+// Wakes the row for its next frame, or to retry a failed download.
+static void schedule(row *r, tw_frame f, ULONGLONG now, unsigned *delay)
 {
-    int cy = y + r->runs[0].y + r->runs[0].h/2;
-    int x = t->padding + DIP(8);
-    COLORREF color = r->badge == ICON_BROADCAST ? RGB24(0xDB3343) :
-        r->badge == ICON_MOD ? RGB24(0x168958) :
-        r->badge == ICON_VIP ? RGB24(0xBC357F) : RGB24(0x6844BF);
-    ui_round(dc, center(x, cy, DIP(16), DIP(16)), DIP(3), color);
-    ui_symbol(dc, r->badge, x, cy, DIP(14), FORE);
+    unsigned next = f.next_ms ? f.next_ms : f.retry_ms;
+    if (!next) return;
+    if (!*delay || next < *delay) *delay = next;
+    if (!r->next_frame || now+next < r->next_frame) r->next_frame = now+next;
+}
+
+static RECT badge_rect(transcript *t, row *r, int y, int i)
+{
+    // A name too long to fit next to its badges starts on the second line.
+    bool wrapped = r->runs[0].x == t->padding;
+    int cy = y + (wrapped ? 0 : r->runs[0].y) + r->runs[0].h/2;
+    return box(t->padding + i*DIP(21), cy-DIP(9), DIP(18), DIP(18));
+}
+
+static void paint_badges(transcript *t, HDC dc, row *r, int y, ULONGLONG now, unsigned *delay)
+{
+    for (int i = 0; i < r->badge_count; ++i) {
+        row_badge slot = r->badges[i];
+        RECT rect = badge_rect(t, r, y, i);
+        if (rect.bottom < t->top || rect.top >= t->h) return;
+        if (slot.emote) {
+            tw_frame f = tw_emote_frame(t->emotes, slot.emote, now);
+            schedule(r, f, now, delay);
+            if (paint_image(t, dc, rect, f)) continue;
+        }
+        if (!slot.fallback) continue;
+        COLORREF color = slot.fallback == ICON_BROADCAST ? RGB24(0xDB3343) :
+            slot.fallback == ICON_MOD ? RGB24(0x168958) :
+            slot.fallback == ICON_VIP ? RGB24(0xBC357F) : RGB24(0x6844BF);
+        ui_round(dc, center(midx(rect), midy(rect), DIP(16), DIP(16)), DIP(3), color);
+        ui_symbol(dc, slot.fallback, midx(rect), midy(rect), DIP(14), FORE);
+    }
 }
 
 static void paint_row(transcript *t, HDC dc, row *r, int y, ULONGLONG now, unsigned *delay)
 {
     r->next_frame = 0;
-    if (r->badge && r->count) paint_badge(t, dc, r, y);
+    if (r->badge_count && r->count) paint_badges(t, dc, r, y, now, delay);
     for (int i = 0; i < r->count; ++i) {
         run *item = r->runs+i;
         RECT rect = box(item->x, y+item->y, item->w, item->h);
         if (rect.bottom < t->top || rect.top >= t->h) continue;
         if (item->emote) {
             tw_frame f = tw_emote_frame(t->emotes, item->emote, now);
-            unsigned next = f.next_ms ? f.next_ms : f.retry_ms;
-            if (next) {
-                if (!*delay || next < *delay) *delay = next;
-                if (!r->next_frame || now+next < r->next_frame) r->next_frame = now+next;
-            }
+            schedule(r, f, now, delay);
             if (paint_image(t, dc, rect, f) || item->style == OVERLAY) continue;
         }
         bool name = item->style == NAME;
@@ -495,9 +566,94 @@ static int viewport(transcript *t, HDC dc)
     return y;
 }
 
+static RECT jump_rect(transcript *t)
+{
+    return following(t) ? (RECT){0} : center(t->w/2, t->h-DIP(30), DIP(150), DIP(34));
+}
+
+// The buffer has to start out zeroed: a full one keeps its last terminator.
+static void append_name(WCHAR *names, size_t size, const WCHAR *separator, const WCHAR *text, int length)
+{
+    size_t used = wcslen(names);
+    _snwprintf(names+used, size-used-1, L"%ls%.*ls", used ? separator : L"", length, text);
+}
+
+static void badge_title(hit *h, row_badge badge)
+{
+    const char *title = tw_emote_title(badge.emote);
+    size_t n = strlen(title);
+    if (n >= COUNT(h->text)) // UTF-16 never needs more units than UTF-8 has bytes
+        for (n = COUNT(h->text)-1; n && (title[n] & 0xC0) == 0x80;) --n;
+    if (n) h->text[MultiByteToWideChar(CP_UTF8, 0, title, (int)n, h->text, COUNT(h->text)-1)] = 0;
+    else if (badge.title) wcscpy(h->text, badge.title);
+}
+
+// Uses the positions of the last full paint, so it matches what is on screen.
+static hit hit_test(transcript *t, POINT p)
+{
+    hit found = {0};
+    RECT view = box(0, t->top, t->w, t->h-t->top), jump = jump_rect(t);
+    if (!PtInRect(&view, p) || PtInRect(&jump, p)) return found;
+    row *r = NULL;
+    for (int i = 0; i < t->count && !r; ++i) {
+        row *candidate = at(t,i);
+        if (candidate->screen_y != INT_MIN && p.y >= candidate->screen_y &&
+            p.y < candidate->screen_y+candidate->height) r = candidate;
+    }
+    if (!r || !r->count) return found;
+    for (int i = 0; i < r->badge_count; ++i) {
+        RECT rect = badge_rect(t, r, r->screen_y, i);
+        if (!PtInRect(&rect, p)) continue;
+        badge_title(&found, r->badges[i]);
+        IntersectRect(&found.target, &rect, &view);
+        return found;
+    }
+    for (int i = 0, end; i < r->count; i = end) {
+        end = i+1;
+        if (r->runs[i].style != EMOTE) continue;
+        hit stack = {.is_emote=true};
+        bool base = false, inside = false;
+        for (end = i; end < r->count && (end == i || r->runs[end].style == OVERLAY); ++end) {
+            run *item = r->runs+end;
+            RECT rect = box(item->x, r->screen_y+item->y, item->w, item->h);
+            append_name(stack.text, COUNT(stack.text), L" + ", r->text+item->start, item->length);
+            append_name(stack.copy, COUNT(stack.copy), L" ", r->text+item->start, item->length);
+            UnionRect(&stack.target, &stack.target, &rect);
+            if (!PtInRect(&rect, p)) continue;
+            inside = true;
+            base |= end == i;
+        }
+        // A wide overlay can cover the next emote, which has to stay reachable.
+        if (!base && (!inside || found.text[0])) continue;
+        found = stack;
+        IntersectRect(&found.target, &found.target, &view);
+        if (base) break;
+    }
+    return found;
+}
+
+static bool update_tip(transcript *t)
+{
+    hit h = {0};
+    if (t->has_mouse) h = hit_test(t, t->mouse);
+    if (!wcscmp(h.text, t->tip) && EqualRect(&h.target, &t->tip_target)) return false;
+    wcscpy(t->tip, h.text);
+    t->tip_target = h.target;
+    return true;
+}
+
+static RECT tip_rect(transcript *t, HDC dc)
+{
+    int w = clamp(ui_measure(dc, t->title, t->tip) + 2*DIP(10), DIP(36), larger(DIP(36), t->w-DIP(12)));
+    int h = DIP(28), y = t->tip_target.top-h-DIP(5);
+    if (y < t->top+DIP(4)) y = t->tip_target.bottom+DIP(5);
+    return box(clamp(midx(t->tip_target)-w/2, DIP(6), t->w-w-DIP(6)), y, w, h);
+}
+
 static void paint(transcript *t, HDC dest, RECT dirty)
 {
-    bool full = t->redraw || !t->canvas.dc || t->canvas.w != t->w || t->canvas.h != t->h;
+    // The rounded corners of a tip can't be blended again over an older frame.
+    bool full = t->redraw || t->tip[0] || !t->canvas.dc || t->canvas.w != t->w || t->canvas.h != t->h;
     HDC dc = ui_buffer(&t->canvas, dest, t->w, t->h);
     t->redraw = false;
     ULONGLONG now = GetTickCount64();
@@ -548,19 +704,41 @@ static void paint(transcript *t, HDC dest, RECT dirty)
         paint_row(t, dc, r, y, now, &delay);
     }
     RestoreDC(dc, saved);
+    update_tip(t); // the rows can have moved under a resting mouse
 overlay:
-    SetRectEmpty(&t->jump);
+    t->jump = jump_rect(t);
     if (!following(t)) {
-        t->jump = center(t->w/2, t->h-DIP(30), DIP(150), DIP(34));
         ui_round(dc, t->jump, DIP(9), t->over_jump ? RGB24(0xCBB8FF) : ACCENT);
         ui_symbol(dc, ICON_DOWN, t->jump.left+DIP(20), midy(t->jump), DIP(16), SIDE);
         ui_text(dc, box(t->jump.left+DIP(23), t->jump.top, width(t->jump)-DIP(26), height(t->jump)),
                 t->title, SIDE, L"Jump to latest", DT_CENTER);
     }
+    if (t->tip[0]) {
+        RECT pill = tip_rect(t, dc);
+        ui_round(dc, pill, DIP(7), RGB24(0x4A4A55));
+        ui_round(dc, inset(pill, 1, 1), DIP(6), FIELD);
+        ui_text(dc, inset(pill, DIP(10), 0), t->title, FORE, t->tip, DT_CENTER);
+    }
     if (dest != dc)
         BitBlt(dest, dirty.left, dirty.top, width(dirty), height(dirty), dc, dirty.left, dirty.top, SRCCOPY);
     KillTimer(t->hwnd, ANIMATE);
     if (t->active && delay) SetTimer(t->hwnd, ANIMATE, larger(33, (int)delay), NULL);
+}
+
+static void copy_text(HWND hwnd, const WCHAR *text)
+{
+    size_t size = (wcslen(text)+1) * sizeof(WCHAR);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, size);
+    void *copy = data ? GlobalLock(data) : NULL;
+    if (!copy) { GlobalFree(data); return; }
+    memcpy(copy, text, size);
+    GlobalUnlock(data);
+    if (OpenClipboard(hwnd)) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, data)) data = NULL;
+        CloseClipboard();
+    }
+    GlobalFree(data);
 }
 
 static void copy_row(transcript *t, POINT point)
@@ -579,21 +757,17 @@ static void copy_row(transcript *t, POINT point)
     if (!r) return;
     // The menu pumps messages and can receive moderation events during tracking.
     int n = MultiByteToWideChar(CP_UTF8, 0, r->event->text, -1, NULL, 0);
-    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * sizeof(WCHAR));
-    WCHAR *text = data ? GlobalLock(data) : NULL;
-    if (!text) { GlobalFree(data); return; }
-    ui_utf16(text, n, r->event->text);
-    GlobalUnlock(data);
+    WCHAR *message = calloc((size_t)larger(n, 1), sizeof(WCHAR));
+    if (!message) return;
+    ui_utf16(message, n, r->event->text);
+    hit h = hit_test(t, local);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Copy message");
-    if (TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, t->hwnd, NULL)
-        && OpenClipboard(t->hwnd)) {
-        EmptyClipboard();
-        if (SetClipboardData(CF_UNICODETEXT, data)) data = NULL;
-        CloseClipboard();
-    }
+    if (h.is_emote) AppendMenuW(menu, MF_STRING, 2, L"Copy emote name");
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, t->hwnd, NULL);
     DestroyMenu(menu);
-    GlobalFree(data);
+    if (cmd) copy_text(t->hwnd, cmd == 2 ? h.copy : message);
+    free(message);
 }
 
 static LRESULT CALLBACK transcript_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -638,7 +812,8 @@ static LRESULT CALLBACK transcript_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 if (r->screen_y == INT_MIN) break;
                 if (!r->next_frame || r->next_frame > now) continue;
                 RECT rect = box(1,r->screen_y,t->w-1,r->height);
-                InvalidateRect(hwnd,&rect,FALSE);
+                // A tip redraws every row, so all their frames have to reach the screen.
+                InvalidateRect(hwnd,t->tip[0] ? NULL : &rect,FALSE);
                 due = true;
             }
             if (!due) InvalidateRect(hwnd,&t->close,FALSE);
@@ -677,10 +852,13 @@ static LRESULT CALLBACK transcript_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         bool close = msg == WM_MOUSEMOVE && PtInRect(&t->close, p);
         bool jump = msg == WM_MOUSEMOVE && PtInRect(&t->jump, p);
         if (close || jump) SetCursor(LoadCursorW(NULL, IDC_HAND));
-        if (close != t->hover || jump != t->over_jump) {
+        if (msg == WM_MOUSEMOVE && !t->has_mouse) ui_leave(hwnd);
+        t->has_mouse = msg == WM_MOUSEMOVE;
+        t->mouse = p;
+        bool tip = update_tip(t);
+        if (tip || close != t->hover || jump != t->over_jump) {
             t->hover = close;
             t->over_jump = jump;
-            if (close || jump) ui_leave(hwnd);
             invalidate(t);
         }
         return 0;
@@ -737,6 +915,8 @@ void transcript_active(HWND hwnd, bool visible)
     } else {
         KillTimer(hwnd, ANIMATE);
         KillTimer(hwnd, RETRY_CATALOG);
+        t->has_mouse = false;
+        update_tip(t);
         ui_free_canvas(&t->canvas);
         free_image(t);
     }

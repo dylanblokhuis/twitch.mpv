@@ -192,7 +192,7 @@ static void TestParsing(void) {
     CHECK([m.name isEqual:@"Bob X"]);
     CHECK([m.text isEqual:@"hello : world "]);
     CHECK([m.userID isEqual:@"42"] && [m.messageID isEqual:@"m-1"] && [m.color isEqual:@"#1E90FF"]);
-    CHECK([m.badges isEqual:(@[@"moderator", @"subscriber", @"vip"])]);
+    CHECK([m.badges isEqual:(@[@"moderator/1", @"subscriber/12", @"vip/1"])]);
     CHECK(!m.action && m.emotes.count == 0);
     CHECK(fabs(m.date.timeIntervalSince1970 - 1700000000.123) < 0.001);
     CHECK([EmoteText(client.messages[1], @"25") isEqual:@"Kappa,Kappa"]);
@@ -211,6 +211,20 @@ static void TestParsing(void) {
     CHECK(Wait(5, ^BOOL { return client.messages.count == 11; }));
     CHECK([client.messages.lastObject.text isEqual:@"👩‍💻 Kappa"] &&
           [EmoteText(client.messages.lastObject,@"25") isEqual:@"Kappa"]);
+
+    NSString *(^fill)(NSUInteger) = ^(NSUInteger n) { return [@"" stringByPaddingToLength:n withString:@"a" startingAtIndex:0]; };
+    NSString *longest = [fill(126) stringByAppendingString:@"/1"], *tooLong = [fill(127) stringByAppendingString:@"/1"];
+    NSArray *valid = @[@"H1Z1_1/1", @"crimson-desert---crest/1", @"predictions/blue-1", @"subscriber/3018", @"no_audio/1", longest];
+    NSArray *malformed = @[@"", @"moderator", @"/", @"/1", @"vip/", @"a/b/1", @"a//1", @"sp\\sace/1", @"dot.ted/1",
+                           @"é/1", @"vip/１", @"vip/\u03011", @"../1", tooLong];
+    NSMutableArray *mixed = [NSMutableArray array];
+    for (NSUInteger i = 0; i < malformed.count; i++) {
+        [mixed addObject:malformed[i]];
+        if (i < valid.count) [mixed addObject:valid[i]];
+    }
+    [server send:Privmsg([@"id=badges;badges=" stringByAppendingString:[mixed componentsJoinedByString:@","]], @"hi")];
+    CHECK(Wait(5, ^BOOL { return client.messages.count == 12; }));
+    CHECK([client.messages.lastObject.badges isEqual:valid]);
     CHECK(!client.offMain);
     [client.chat disconnect];
     [server stop];

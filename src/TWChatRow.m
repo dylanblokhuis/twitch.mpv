@@ -2,14 +2,17 @@
 #import "TWUI.h"
 #import <CoreText/CoreText.h>
 
-static const CGFloat kInset = 15, kEmoteHeight = 26;
+static const CGFloat kInset = 15, kEmoteHeight = 26, kBadgeSize = 18;
+static const NSUInteger kMaxBadges = 8;
 static NSString *const kInline = @"TWInline";
 
 // A run delegate reserves one inline box for a badge or stack of emotes.
 // Zero-width 7TV modifiers share the previous box even across a line wrap.
 @interface TWInline : NSObject
-@property (nonatomic) NSImage *badge;
-@property (nonatomic) NSMutableArray<TWEmote *> *stack;
+@property (nonatomic) NSMutableArray<TWEmote *> *stack; // emotes only
+@property (nonatomic) TWEmote *badgeEmote;
+@property (nonatomic) NSImage *badge;     // drawn until badgeEmote's image has loaded
+@property (nonatomic) NSString *badgeTitle; // set for every badge, nil for emotes
 @property (nonatomic) NSRect rect;
 @end
 @implementation TWInline
@@ -17,7 +20,10 @@ static NSString *const kInline = @"TWInline";
 
 static CGFloat Ascent(void *context) { return NSHeight([(__bridge TWInline *)context rect]) / 2 + 5; }
 static CGFloat Descent(void *context) { return Ascent(context) - 10; }
-static CGFloat Width(void *context) { return NSWidth([(__bridge TWInline *)context rect]) + 2; }
+static CGFloat Width(void *context) {
+    TWInline *box = (__bridge TWInline *)context;
+    return NSWidth(box.rect) + (box.badgeTitle ? 3 : 2);
+}
 static void Release(void *context) { CFRelease(context); }
 
 static void AppendBox(NSMutableAttributedString *line, TWInline *box) {
@@ -45,21 +51,29 @@ static NSColor *NameColor(TWChatMessage *m) {
     return c;
 }
 
-static NSImage *Badge(NSArray<NSString *> *names) {
-    static NSDictionary *images;
+// Shown while the real badge loads, or when Twitch's catalog is unavailable.
+static NSImage *FallbackBadge(NSString *setID) {
+    static NSDictionary<NSString *, NSImage *> *images;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        NSImage *shield = TWSymbol(@"checkmark.shield.fill", 12, TWColor(0x4ED18A));
+        NSImage *star = TWSymbol(@"star.fill", 11, TWAccent());
         images = @{
             @"broadcaster":TWSymbol(@"video.fill", 12, TWColor(0xFF6978)),
-            @"moderator":TWSymbol(@"checkmark.shield.fill", 12, TWColor(0x4ED18A)),
+            @"moderator":shield,
+            @"lead_moderator":shield,
             @"vip":TWSymbol(@"diamond.fill", 11, TWColor(0xFC73D2)),
             @"staff":TWSymbol(@"checkmark.seal.fill", 12, TWAccent()),
-            @"subscriber":TWSymbol(@"star.fill", 11, TWAccent()),
-            @"founder":TWSymbol(@"star.fill", 11, TWAccent()),
+            @"subscriber":star,
+            @"founder":star,
         };
     });
-    for (NSString *name in names) if (images[name]) return images[name];
-    return nil;
+    return images[setID];
+}
+
+static NSString *FallbackTitle(NSString *setID) {
+    if ([setID isEqualToString:@"vip"]) return @"VIP";
+    return [setID stringByReplacingOccurrencesOfString:@"_" withString:@" "].capitalizedString;
 }
 
 static NSRegularExpression *Words(void) {
@@ -73,12 +87,19 @@ static NSRegularExpression *Words(void) {
 
 static NSAttributedString *MessageText(TWChatMessage *m, TWEmotes *emotes) {
     NSMutableAttributedString *out = [NSMutableAttributedString new];
-    NSImage *badge = Badge(m.badges);
-    if (badge) {
+    NSUInteger badges = 0;
+    for (NSString *token in m.badges) {
+        NSString *setID = [token componentsSeparatedByString:@"/"].firstObject;
+        TWEmote *emote = [emotes badgeForToken:token];
+        NSImage *fallback = FallbackBadge(setID);
+        if (!emote && !fallback) continue;
         TWInline *box = [TWInline new];
-        box.badge = badge;
-        box.rect = NSMakeRect(0, 0, 15, 15);
+        box.badgeEmote = emote;
+        box.badge = fallback;
+        box.badgeTitle = emote.name ?: FallbackTitle(setID);
+        box.rect = NSMakeRect(0, 0, kBadgeSize, kBadgeSize);
         AppendBox(out, box);
+        if (++badges == kMaxBadges) break;
     }
     NSColor *name = NameColor(m);
     NSString *prefix = [m.name stringByAppendingString:m.action ? @" " : @": "];
@@ -124,6 +145,14 @@ static NSAttributedString *MessageText(TWChatMessage *m, TWEmotes *emotes) {
         [out appendAttributedString:[[NSAttributedString alloc] initWithString:[text substringFromIndex:cursor]
                                                                      attributes:style]];
     return out;
+}
+
+static void DrawImage(TWEmoteImage *image, NSRect rect, NSTimeInterval time) {
+    CGFloat scale = MIN(NSWidth(rect) / image.size.width, NSHeight(rect) / image.size.height);
+    NSSize size = NSMakeSize(image.size.width * scale, image.size.height * scale);
+    NSRect dest = NSMakeRect(NSMidX(rect) - size.width / 2, NSMidY(rect) - size.height / 2, size.width, size.height);
+    [[image frameAtTime:time] drawInRect:dest fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                                fraction:1 respectFlipped:YES hints:nil];
 }
 
 @interface TWLine : NSObject
@@ -192,7 +221,10 @@ static NSAttributedString *MessageText(TWChatMessage *m, TWEmotes *emotes) {
     for (TWInline *box in _boxes) {
         NSRect rect = NSOffsetRect(box.rect, 0, _top);
         if (!NSIntersectsRect(rect, dirty)) continue;
-        if (box.badge) {
+        TWEmoteImage *badge = box.badgeEmote ? [emotes imageForEmote:box.badgeEmote] : nil;
+        if (badge) {
+            DrawImage(badge, rect, time);
+        } else if (box.badge) {
             NSSize size = box.badge.size;
             NSRect position = NSMakeRect(NSMidX(rect) - size.width / 2, NSMidY(rect) - size.height / 2,
                                          size.width, size.height);
@@ -209,12 +241,7 @@ static NSAttributedString *MessageText(TWChatMessage *m, TWEmotes *emotes) {
                 }
                 continue;
             }
-            CGFloat scale = MIN(NSWidth(rect) / image.size.width, NSHeight(rect) / image.size.height);
-            NSSize size = NSMakeSize(image.size.width * scale, image.size.height * scale);
-            NSRect dest = NSMakeRect(NSMidX(rect) - size.width / 2, NSMidY(rect) - size.height / 2,
-                                     size.width, size.height);
-            [[image frameAtTime:time] drawInRect:dest fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
-                                        fraction:1 respectFlipped:YES hints:nil];
+            DrawImage(image, rect, time);
         }
     }
 }
@@ -222,6 +249,8 @@ static NSAttributedString *MessageText(TWChatMessage *m, TWEmotes *emotes) {
 - (NSTimeInterval)nextChangeAfter:(NSTimeInterval)time emotes:(TWEmotes *)emotes {
     NSTimeInterval next = INFINITY;
     for (TWInline *box in _boxes) {
+        TWEmoteImage *badge = box.badgeEmote ? [emotes imageForEmote:box.badgeEmote] : nil;
+        if (badge.animated) next = MIN(next, [badge timeUntilNextFrame:time]);
         for (TWEmote *emote in box.stack) {
             TWEmoteImage *image = [emotes imageForEmote:emote];
             if (image.animated) next = MIN(next, [image timeUntilNextFrame:time]);
@@ -230,11 +259,22 @@ static NSAttributedString *MessageText(TWChatMessage *m, TWEmotes *emotes) {
     return next;
 }
 
-- (NSString *)emoteNameAtPoint:(NSPoint)point {
-    for (TWInline *box in _boxes) {
-        if (NSPointInRect(point, NSOffsetRect(box.rect, 0, _top)))
-            return [[box.stack valueForKey:@"name"] componentsJoinedByString:@" + "];
-    }
+- (TWInline *)boxAtPoint:(NSPoint)point {
+    for (TWInline *box in _boxes)
+        if (NSPointInRect(point, NSOffsetRect(box.rect, 0, _top))) return box;
     return nil;
+}
+
+// As typed in chat, so that pasting it works. nil on a badge: its title can't be typed.
+- (NSString *)emoteNameAtPoint:(NSPoint)point {
+    return [[[self boxAtPoint:point].stack valueForKey:@"name"] componentsJoinedByString:@" "];
+}
+
+- (NSString *)toolTipAtPoint:(NSPoint)point { return [self toolTipAtPoint:point rect:NULL]; }
+
+- (NSString *)toolTipAtPoint:(NSPoint)point rect:(NSRect *)rect {
+    TWInline *box = [self boxAtPoint:point];
+    if (rect) *rect = box ? NSOffsetRect(box.rect, 0, _top) : NSZeroRect;
+    return box.badgeTitle ?: [[box.stack valueForKey:@"name"] componentsJoinedByString:@" + "];
 }
 @end

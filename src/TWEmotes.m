@@ -288,6 +288,50 @@ static NSDictionary<NSString *, TWEmote *> *ParseEmotes(NSArray *entries) {
     return result;
 }
 
+static BOOL IsIdentifier(NSString *s) {
+    static NSCharacterSet *invalid;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        invalid = [NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"].invertedSet;
+    });
+    return s.length && s.length <= 128 && ![s rangeOfCharacterFromSet:invalid].length;
+}
+
+static BOOL IsBadgeToken(NSString *token) {
+    if (token.length > 128) return NO;
+    NSArray<NSString *> *parts = [token componentsSeparatedByString:@"/"];
+    return parts.count == 2 && IsIdentifier(parts[0]) && IsIdentifier(parts[1]);
+}
+
+/// Badges are drawn at 18pt; the 36px file is exact at 2x.
+static NSURL *BadgeURL(NSDictionary *badge) {
+    for (NSString *size in @[@"image2x", @"image4x", @"image1x"]) {
+        NSString *string = String(badge[size]);
+        NSURL *url = string.length ? [NSURL URLWithString:string] : nil;
+        NSString *host = url.host.lowercaseString;
+        if ([url.scheme.lowercaseString isEqualToString:@"https"] &&
+            ([host hasSuffix:@".jtvnw.net"] || [host hasSuffix:@".twitchcdn.net"])) return url;
+    }
+    return nil;
+}
+
+static NSDictionary<NSString *, TWEmote *> *ParseBadges(NSArray *entries) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (id entry in entries) {
+        if (result.count >= kMaxCatalogEmotes) break;
+        NSDictionary *badge = Dict(entry);
+        NSString *setID = String(badge[@"setID"]), *title = String(badge[@"title"]);
+        NSString *token = [NSString stringWithFormat:@"%@/%@", setID, String(badge[@"version"]) ?: @""];
+        NSURL *url = BadgeURL(badge);
+        if (!setID || !IsBadgeToken(token) || !url) continue;
+        // Keyed by URL: "subscriber/0" is a different picture in every channel.
+        result[token] = [[TWEmote alloc] initWithKey:[@"badge:" stringByAppendingString:url.absoluteString]
+                                                name:title.length ? title : setID zeroWidth:NO url:url];
+    }
+    return result;
+}
+
 #pragma mark - HTTP with a hard body limit
 
 typedef void (^TWFetchCompletion)(NSData *_Nullable data, NSInteger status);
@@ -323,9 +367,7 @@ typedef void (^TWFetchCompletion)(NSData *_Nullable data, NSInteger status);
 }
 /// Completion gets data only for a complete 2xx body. Status is 0 for transport
 /// errors, and 413 for a body over the limit.
-- (NSURLSessionTask *)fetch:(NSURL *)url fresh:(BOOL)fresh limit:(NSUInteger)limit completion:(TWFetchCompletion)completion {
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    if (fresh) request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+- (NSURLSessionTask *)fetch:(NSURLRequest *)request limit:(NSUInteger)limit completion:(TWFetchCompletion)completion {
     NSURLSessionDataTask *task = [_session dataTaskWithRequest:request];
     TWFetch *fetch = [TWFetch new];
     fetch.limit = limit;
@@ -367,6 +409,98 @@ typedef void (^TWFetchCompletion)(NSData *_Nullable data, NSInteger status);
 
 static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 || status == 429 || status >= 500; }
 
+#pragma mark - Catalogs
+
+/// `root` is nil without a 2xx JSON object. Returns nil on failure, and may then
+/// replace `status` to say whether a retry makes sense.
+typedef NSDictionary<NSString *, TWEmote *> *_Nullable (^TWCatalogParser)(NSDictionary *_Nullable root, NSInteger *status);
+
+/// One downloadable token table. Main queue only, except for the immutable parser.
+@interface TWCatalog : NSObject
+@property (nonatomic, readonly) NSURLRequest *request;
+@property (nonatomic, readonly) TWCatalogParser parse;
+@property (nonatomic) NSDictionary<NSString *, TWEmote *> *entries; // nil until loaded
+@property (nonatomic) BOOL loading;                                 // or waiting for a quick retry
+@property (nonatomic) BOOL cancelled;                               // its channel was left
+@property (nonatomic) NSURLSessionTask *task;
+@end
+
+@implementation TWCatalog
+- (instancetype)initWithRequest:(NSMutableURLRequest *)request parse:(TWCatalogParser)parse {
+    if ((self = [super init])) {
+        request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _request = [request copy];
+        _parse = [parse copy];
+    }
+    return self;
+}
+- (void)cancel {
+    _cancelled = YES;
+    [_task cancel];
+    _task = nil;
+}
+@end
+
+static NSMutableURLRequest *Get(NSString *url) { return [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]]; }
+
+static NSMutableURLRequest *TwitchQuery(NSDictionary *body) {
+    NSMutableURLRequest *request = Get(@"https://gql.twitch.tv/gql");
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+    [request setValue:@"kimne78kx3ncx6brgo4mv6wki5h1ko" forHTTPHeaderField:@"Client-ID"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    return request;
+}
+
+#define BADGE_FIELDS "{setID version title image1x:imageURL(size:NORMAL) " \
+    "image2x:imageURL(size:DOUBLE) image4x:imageURL(size:QUADRUPLE)}"
+
+static TWCatalog *GlobalEmotes(void) {
+    return [[TWCatalog alloc] initWithRequest:Get(@"https://7tv.io/v3/emote-sets/global")
+                                        parse:^NSDictionary *(NSDictionary *root, NSInteger *status) {
+        return root ? ParseEmotes(Array(root[@"emotes"])) : nil;
+    }];
+}
+
+static TWCatalog *ChannelEmotes(NSString *channelID) {
+    return [[TWCatalog alloc] initWithRequest:Get([@"https://7tv.io/v3/users/twitch/" stringByAppendingString:channelID])
+                                        parse:^NSDictionary *(NSDictionary *root, NSInteger *status) {
+        if (root) return ParseEmotes(Array(Dict(root[@"emote_set"])[@"emotes"]));
+        return *status == 404 ? @{} : nil; // no 7TV account
+    }];
+}
+
+static BOOL HasErrors(NSDictionary *root) {
+    id errors = root[@"errors"];
+    return errors && ![errors isEqual:NSNull.null] && (![errors isKindOfClass:NSArray.class] || [(NSArray *)errors count] > 0);
+}
+
+// GraphQL reports its own failures with HTTP 200; without usable badges those are treated as a 503.
+static TWCatalog *GlobalBadges(void) {
+    return [[TWCatalog alloc] initWithRequest:TwitchQuery(@{@"query": @"{badges" BADGE_FIELDS "}"})
+                                        parse:^NSDictionary *(NSDictionary *root, NSInteger *status) {
+        NSArray *badges = Array(Dict(root[@"data"])[@"badges"]);
+        if (badges) return ParseBadges(badges);
+        if (*status / 100 == 2) *status = 503;
+        return nil;
+    }];
+}
+
+static TWCatalog *ChannelBadges(NSString *channelID) {
+    NSDictionary *body = @{@"query": @"query($id:ID!){user(id:$id){broadcastBadges" BADGE_FIELDS "}}",
+                           @"variables": @{@"id": channelID}};
+    return [[TWCatalog alloc] initWithRequest:TwitchQuery(body)
+                                        parse:^NSDictionary *(NSDictionary *root, NSInteger *status) {
+        NSDictionary *data = Dict(root[@"data"]), *user = Dict(data[@"user"]);
+        NSArray *badges = Array(user[@"broadcastBadges"]);
+        if (badges) return ParseBadges(badges);
+        if (!HasErrors(root) && ([data[@"user"] isEqual:NSNull.null] || [user[@"broadcastBadges"] isEqual:NSNull.null]))
+            return @{}; // unknown user, or no badges
+        if (*status / 100 == 2) *status = 503;
+        return nil;
+    }];
+}
+
 #pragma mark - Provider
 
 @interface TWImageJob : NSObject {
@@ -398,11 +532,10 @@ static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 
     TWFetcher *_fetcher;
     NSOperationQueue *_workQueue;
 
-    NSDictionary<NSString *, TWEmote *> *_global, *_channel; // nil until loaded
+    TWCatalog *_global, *_globalBadges;
+    TWCatalog *_channel, *_channelBadges; // nil without a channel
     NSString *_channelID;
     NSUInteger _generation; // bumped by every channel change
-    BOOL _globalLoading, _channelLoading;
-    NSURLSessionTask *_channelTask;
 
     NSMutableDictionary<NSString *, TWCacheEntry *> *_cache;
     uint64_t _useCounter;
@@ -431,6 +564,8 @@ static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 
         _workQueue = [NSOperationQueue new];
         _workQueue.maxConcurrentOperationCount = 2;
         _workQueue.qualityOfService = NSQualityOfServiceUtility;
+        _global = GlobalEmotes();
+        _globalBadges = GlobalBadges();
         _cache = [NSMutableDictionary dictionary];
         _jobs = [NSMutableDictionary dictionary];
         _queued = [NSMutableArray array];
@@ -452,76 +587,48 @@ static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 
 
 #pragma mark Catalogs
 
-/// Runs `completion` on main with parsed emotes, or nil on failure. An absent set is empty.
-- (NSURLSessionTask *)fetchCatalog:(NSURL *)url isUser:(BOOL)isUser
-                        completion:(void (^)(NSDictionary *_Nullable emotes, NSInteger status))completion {
+- (void)loadGlobal {
+    [self loadIfNeeded:_global];
+    [self loadIfNeeded:_globalBadges];
+}
+
+- (void)loadIfNeeded:(TWCatalog *)catalog {
+    if (catalog && !catalog.entries && !catalog.loading) [self load:catalog attempt:1];
+}
+
+- (void)load:(TWCatalog *)catalog attempt:(NSUInteger)attempt {
+    __weak typeof(self) weak = self;
     NSOperationQueue *work = _workQueue;
-    return [_fetcher fetch:url fresh:YES limit:kMaxCatalogBytes completion:^(NSData *data, NSInteger status) {
+    catalog.loading = YES;
+    catalog.task = [_fetcher fetch:catalog.request limit:kMaxCatalogBytes completion:^(NSData *data, NSInteger status) {
         [work addOperationWithBlock:^{
-            NSDictionary *emotes = nil;
+            NSInteger result = status;
             NSDictionary *root = data ? Dict([NSJSONSerialization JSONObjectWithData:data options:0 error:NULL]) : nil;
-            if (root) emotes = ParseEmotes(Array((isUser ? Dict(root[@"emote_set"]) : root)[@"emotes"]));
-            else if (isUser && status == 404) emotes = @{}; // no 7TV account
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(emotes, status); });
+            NSDictionary *entries = catalog.parse(root, &result);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weak finish:catalog entries:entries status:result attempt:attempt];
+            });
         }];
     }];
 }
 
-- (void)loadGlobal {
-    if (_global || _globalLoading) return;
-    _globalLoading = YES;
-    [self loadGlobalAttempt:1];
-}
-
-- (void)loadGlobalAttempt:(NSUInteger)attempt {
-    __weak typeof(self) weak = self;
-    [self fetchCatalog:[NSURL URLWithString:@"https://7tv.io/v3/emote-sets/global"] isUser:NO
-            completion:^(NSDictionary *emotes, NSInteger status) {
-        TWEmotes *me = weak;
-        if (!me) return;
-        if (emotes) {
-            me->_globalLoading = NO;
-            me->_global = emotes;
-            if (me.onCatalogChanged) me.onCatalogChanged();
-        } else if (IsTransient(status) && attempt < kMaxAttempts) {
-            [me after:me.retryDelay * attempt * attempt run:^(TWEmotes *me) { [me loadGlobalAttempt:attempt + 1]; }];
-        } else {
-            me->_globalLoading = NO;
-            if (IsTransient(status)) [me after:me.catalogRetryDelay run:^(TWEmotes *me) {
-                if (!me->_globalLoading && !me->_global) {
-                    me->_globalLoading = YES;
-                    [me loadGlobalAttempt:kMaxAttempts];
-                }
-            }];
-        }
-    }];
-}
-
-- (void)loadChannelAttempt:(NSUInteger)attempt {
-    __weak typeof(self) weak = self;
-    NSUInteger generation = _generation;
-    _channelLoading = YES;
-    NSURL *url = [NSURL URLWithString:[@"https://7tv.io/v3/users/twitch/" stringByAppendingString:_channelID]];
-    _channelTask = [self fetchCatalog:url isUser:YES completion:^(NSDictionary *emotes, NSInteger status) {
-        TWEmotes *me = weak;
-        if (!me || me->_generation != generation) return;
-        me->_channelTask = nil;
-        if (emotes) {
-            me->_channelLoading = NO;
-            me->_channel = emotes;
-            if (emotes.count && me.onCatalogChanged) me.onCatalogChanged();
-        } else if (IsTransient(status) && attempt < kMaxAttempts) {
-            [me after:me.retryDelay * attempt * attempt run:^(TWEmotes *me) {
-                if (me->_generation == generation) [me loadChannelAttempt:attempt + 1];
-            }];
-        } else {
-            me->_channelLoading = NO;
-            if (IsTransient(status)) [me after:me.catalogRetryDelay run:^(TWEmotes *me) {
-                if (me->_generation == generation && !me->_channel && !me->_channelLoading)
-                    [me loadChannelAttempt:kMaxAttempts];
-            }];
-        }
-    }];
+- (void)finish:(TWCatalog *)catalog entries:(NSDictionary *)entries status:(NSInteger)status attempt:(NSUInteger)attempt {
+    if (catalog.cancelled) return;
+    catalog.task = nil;
+    if (entries) {
+        catalog.loading = NO;
+        catalog.entries = entries;
+        if (entries.count && self.onCatalogChanged) self.onCatalogChanged();
+    } else if (IsTransient(status) && attempt < kMaxAttempts) {
+        [self after:_retryDelay * attempt * attempt run:^(TWEmotes *me) {
+            if (!catalog.cancelled) [me load:catalog attempt:attempt + 1];
+        }];
+    } else {
+        catalog.loading = NO;
+        if (IsTransient(status)) [self after:_catalogRetryDelay run:^(TWEmotes *me) {
+            if (!catalog.cancelled && !catalog.loading && !catalog.entries) [me load:catalog attempt:kMaxAttempts];
+        }];
+    }
 }
 
 - (void)after:(NSTimeInterval)delay run:(void (^)(TWEmotes *me))block {
@@ -539,19 +646,21 @@ static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 
     [self loadGlobal];
     if (channelID == _channelID || [channelID isEqualToString:_channelID]) {
         // Same channel: only useful as a retry after giving up.
-        if (_channelID && !_channel && !_channelLoading) [self loadChannelAttempt:1];
+        [self loadIfNeeded:_channel];
+        [self loadIfNeeded:_channelBadges];
         return;
     }
     NSUInteger generation = ++_generation;
-    [_channelTask cancel];
-    _channelTask = nil;
-    _channelLoading = NO;
+    BOOL hadEntries = _channel.entries.count || _channelBadges.entries.count;
+    [_channel cancel];
+    [_channelBadges cancel];
     _channelID = [channelID copy];
-    BOOL hadEmotes = _channel.count > 0;
-    _channel = nil;
+    _channel = _channelID ? ChannelEmotes(_channelID) : nil;
+    _channelBadges = _channelID ? ChannelBadges(_channelID) : nil;
     [self cancelImageLoads];
-    if (_channelID) [self loadChannelAttempt:1];
-    if (hadEmotes) [self after:0 run:^(TWEmotes *me) {
+    [self loadIfNeeded:_channel];
+    [self loadIfNeeded:_channelBadges];
+    if (hadEntries) [self after:0 run:^(TWEmotes *me) {
         if (me->_generation == generation && me.onCatalogChanged) me.onCatalogChanged();
     }];
 }
@@ -559,18 +668,18 @@ static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 
 - (TWEmote *)emoteForToken:(NSString *)token {
     NSAssert(NSThread.isMainThread, @"TWEmotes is main-queue only");
     if (!token) return nil;
-    return _channel[token] ?: _global[token];
+    return _channel.entries[token] ?: _global.entries[token];
+}
+
+- (TWEmote *)badgeForToken:(NSString *)token {
+    NSAssert(NSThread.isMainThread, @"TWEmotes is main-queue only");
+    if (!IsBadgeToken(token)) return nil;
+    return _channelBadges.entries[token] ?: _globalBadges.entries[token];
 }
 
 - (TWEmote *)twitchEmoteWithID:(NSString *)emoteID name:(NSString *)name {
-    static NSCharacterSet *invalid;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        invalid = [NSCharacterSet characterSetWithCharactersInString:
-            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"].invertedSet;
-    });
     NSURL *url = nil;
-    if (emoteID.length && emoteID.length <= 128 && ![emoteID rangeOfCharacterFromSet:invalid].length) {
+    if (IsIdentifier(emoteID)) {
         // "default" serves a GIF for animated emotes and a PNG otherwise.
         url = [NSURL URLWithString:[NSString stringWithFormat:
             @"https://static-cdn.jtvnw.net/emoticons/v2/%@/default/dark/2.0", emoteID]];
@@ -618,7 +727,7 @@ static BOOL IsTransient(NSInteger status) { return status == 0 || status == 408 
         job.attempts++;
         __weak typeof(self) weak = self;
         NSOperationQueue *work = _workQueue;
-        job.task = [_fetcher fetch:job.emote.url fresh:NO limit:kMaxImageFileBytes completion:^(NSData *data, NSInteger status) {
+        job.task = [_fetcher fetch:[NSURLRequest requestWithURL:job.emote.url] limit:kMaxImageFileBytes completion:^(NSData *data, NSInteger status) {
             [work addOperationWithBlock:^{
                 if (atomic_load(&job->cancelled)) return;
                 TWEmoteImage *image = data ? DecodeImage(data) : nil;

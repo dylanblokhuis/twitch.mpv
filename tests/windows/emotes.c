@@ -1,11 +1,12 @@
 // Offline by default. Build all tests with make windows-tests.
-// One test: emotes-test.exe <map|decode|catalog|failures|switch|bounds>
+// One test: emotes-test.exe <map|decode|catalog|failures|switch|bounds|badges|badge-switch|badge-errors>
 // Live: emotes-test.exe --live <twitch user id>
 #include "http.h"
 static unsigned char *test_http(const char *, const char *, const char *, size_t, size_t *, int *);
 #define tw_http test_http
 #include "../../windows/emotes.c" // for internals: cache_limit, retry_ms, queue and cache state
 #undef tw_http
+#include <wincodec.h>
 
 static int failures, checks;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
@@ -45,6 +46,10 @@ static const unsigned char webp_still[] = {
 #pragma endregion
 #pragma region HTTP stub
 
+#define GQL_URL "https://gql.twitch.tv/gql"
+#define GLOBAL_BADGES_URL GQL_URL "#global"
+#define CHANNEL_BADGES_URL GQL_URL "#channel:"
+
 typedef struct {
     char url[128];
     const void *body;
@@ -56,6 +61,7 @@ typedef struct {
 static SRWLOCK stub_lock = SRWLOCK_INIT;
 static route routes[1024];
 static int route_count, in_flight, peak;
+static int bad_posts;
 static bool live;
 
 static route *find(const char *url) { // lock held; creates a 404
@@ -69,7 +75,21 @@ static route *find(const char *url) { // lock held; creates a 404
 
 static unsigned char *test_http(const char *url, const char *post, const char *headers, size_t max, size_t *length, int *status) {
     if (live) return tw_http(url, post, headers, max, length, status);
+    char key[128];
+    bool valid = !post;
+    if (post && !strcmp(url, GQL_URL)) {
+        // One endpoint: route by the parsed request, so broken JSON never matches.
+        cJSON *request = cJSON_Parse(post);
+        const char *query = string_field(request, "query");
+        const char *id = string_field(field(request, "variables"), "id");
+        bool channel = strstr(query, "broadcastBadges") != NULL;
+        valid = headers && !strncmp(headers, "Client-ID: ", 11) && (channel ? *id != 0 : !strncmp(query, "{badges{", 8));
+        snprintf(key, sizeof key, "%s%s", channel ? CHANNEL_BADGES_URL : GLOBAL_BADGES_URL, channel ? id : "");
+        cJSON_Delete(request);
+        url = key;
+    }
     AcquireSRWLockExclusive(&stub_lock);
+    bad_posts += !valid;
     route *r = find(url);
     r->hits++;
     in_flight++;
@@ -175,8 +195,33 @@ static tw_frame at(const tw_image *image, int i) {
                       .width=image->width, .height=image->height};
 }
 
+static void serve_text(const char *url, const char *body) { serve(url, body, strlen(body), 200); }
+
+#define BADGE_URL(id) "https://static-cdn.jtvnw.net/badges/v1/" id
+#define NO_GLOBAL_BADGES "{\"data\":{\"badges\":[]}}"
+#define NO_CHANNEL_BADGES "{\"data\":{\"user\":{\"broadcastBadges\":[]}}}"
+#define BADGE_AT(set, version, base) "{\"setID\":\"" set "\",\"version\":\"" version "\",\"title\":\"T\"," \
+    "\"image1x\":\"" base "/1\",\"image2x\":\"" base "/2\",\"image4x\":\"" base "/3\"}"
+#define BADGE(set, version, id) BADGE_AT(set, version, BADGE_URL(id))
+#define GLOBAL_BADGE_SET(list) "{\"data\":{\"badges\":[" list "]}}"
+#define CHANNEL_BADGE_SET(list) "{\"data\":{\"user\":{\"broadcastBadges\":[" list "]}}}"
+
+static void serve_no_badges(void) {
+    serve_text(GLOBAL_BADGES_URL, NO_GLOBAL_BADGES);
+    serve_text(CHANNEL_BADGES_URL "1", NO_CHANNEL_BADGES);
+    serve_text(CHANNEL_BADGES_URL "2", NO_CHANNEL_BADGES);
+    serve_text(CHANNEL_BADGES_URL "3", NO_CHANNEL_BADGES);
+}
+
+static void fast_retries(tw_emotes *e) {
+    AcquireSRWLockExclusive(&e->shared->lock);
+    e->shared->retry_ms = 10;
+    ReleaseSRWLockExclusive(&e->shared->lock);
+}
+
 static tw_emotes *open_with(const char *global, const char *channel) {
     reset();
+    serve_no_badges();
     static char bodies[2][65536];
     snprintf(bodies[0], sizeof *bodies, "{\"emotes\":[%s]}", global);
     snprintf(bodies[1], sizeof *bodies, "{\"emote_set\":{\"emotes\":[%s]}}", channel);
@@ -185,10 +230,8 @@ static tw_emotes *open_with(const char *global, const char *channel) {
     turn(NULL);
     catalog_changes = messages = 0;
     tw_emotes *e = tw_emotes_open("1", window, NOTIFY);
-    AcquireSRWLockExclusive(&e->shared->lock);
-    e->shared->retry_ms = 10;
-    ReleaseSRWLockExclusive(&e->shared->lock);
-    WAIT(e, e->global_loaded && e->channel_loaded);
+    fast_retries(e);
+    WAIT(e, e->global_loaded && e->channel_loaded && e->global_badges_loaded && e->channel_badges_loaded);
     return e;
 }
 
@@ -312,6 +355,9 @@ static void test_catalog(void) {
     CHECK(t && t == tw_emotes_twitch(e, "emotesv2_a") && !tw_emote_zero_width(t) && tw_emote_aspect(t) == 1);
     WAIT(e, tw_emote_frame(e, t, 0).bgra);
     CHECK(tw_emote_frame(e, t, 5).next_ms == 0 && tw_emote_frame(e, t, 5).width == 4);
+    // The title is the 7TV name as shown, and never NULL.
+    CHECK(!strcmp(tw_emote_title(a), "alias\xc3\xa9") && !strcmp(tw_emote_title(b), "second"));
+    CHECK(!strcmp(tw_emote_title(t), "emotesv2_a") && !strcmp(tw_emote_title(NULL), ""));
     tw_emotes_close(e);
 }
 
@@ -504,13 +550,272 @@ static void test_bounds(void) {
     tw_emotes_close(e);
 }
 
+// Opens channel 1 with badge catalogs and empty 7TV sets.
+static tw_emotes *open_badges(const char *global, const char *channel, int height) {
+    reset();
+    serve_no_badges();
+    serve_text(GLOBAL_URL, "{\"emotes\":[]}");
+    serve_text(GLOBAL_BADGES_URL, global);
+    serve_text(CHANNEL_BADGES_URL "1", channel);
+    turn(NULL);
+    catalog_changes = messages = 0;
+    tw_emotes *e = tw_emotes_scaled("1", window, NOTIFY, height);
+    fast_retries(e);
+    WAIT(e, e->global_loaded && e->channel_loaded && e->global_badges_loaded && e->channel_badges_loaded);
+    return e;
+}
+
+static bool badge_is(tw_emotes *e, const char *badge, const char *url) {
+    tw_emote *b = tw_emotes_badge(e, badge);
+    return b && !strcmp(b->url, url) && !strncmp(b->key, "badge:", 6) && !strcmp(b->key + 6, url) &&
+        !strcmp(b->name, badge) && tw_emote_aspect(b) == 1 && !tw_emote_zero_width(b);
+}
+
+// Global chat, event and subscriber badges.
+#define CHAT_BADGES GLOBAL_BADGE_SET(BADGE("blossom-badge", "4", "blossom") "," BADGE("premium", "1", "prime") "," \
+    BADGE("sub-gifter", "50", "gifter") "," BADGE("moderator", "1", "mod") "," BADGE("subscriber", "0", "star"))
+
+static void test_badges(void) {
+    CHECK(badge_height(28) == 18 && badge_height(52) == 33 && badge_height(56) == 36 && badge_height(1) == 1);
+    bad_posts = 0;
+    tw_emotes *e = open_badges(CHAT_BADGES, CHANNEL_BADGE_SET(BADGE("subscriber", "0", "own0") ","
+        BADGE("subscriber", "3012", "own3012") "," BADGE("bits", "5000", "bits")), TARGET_HEIGHT);
+    CHECK(!bad_posts && hits(GLOBAL_BADGES_URL) == 1 && hits(CHANNEL_BADGES_URL "1") == 1);
+    CHECK(catalog_changes >= 1 && !tw_emotes_need_retry(e));
+    CHECK(badge_is(e, "blossom-badge/4", BADGE_URL("blossom/2")) && badge_is(e, "premium/1", BADGE_URL("prime/2")));
+    CHECK(badge_is(e, "sub-gifter/50", BADGE_URL("gifter/2")) && badge_is(e, "moderator/1", BADGE_URL("mod/2")));
+    CHECK(badge_is(e, "subscriber/0", BADGE_URL("own0/2")) && badge_is(e, "subscriber/3012", BADGE_URL("own3012/2")));
+    CHECK(badge_is(e, "bits/5000", BADGE_URL("bits/2")));
+    static const char *const malformed[] = {"", "/", "vip", "vip/", "/1", "vip/1/2", "vip/1,", "../1", "vip/\xc3\xa9", "vip/2"};
+    for (size_t i = 0; i < ARRAYSIZE(malformed); i++) CHECK(!tw_emotes_badge(e, malformed[i]));
+    char lengthy[140];
+    memset(lengthy, 'a', sizeof lengthy);
+    lengthy[1] = '/';
+    lengthy[128] = 0;
+    CHECK(valid_badge(lengthy) && !tw_emotes_badge(e, lengthy) && !tw_emotes_badge(e, NULL));
+    lengthy[128] = 'a', lengthy[129] = 0;
+    CHECK(!valid_badge(lengthy));
+    CHECK(!tw_emotes_lookup(e, "premium/1")); // badges are not emotes
+
+    // Drawn at 33 pixels; the emote next to it at 52. Both sources are larger.
+    static unsigned char large[2][8192];
+    size_t sizes[2];
+    for (int i = 0; i < 2; i++) { // an opaque square, stored uncompressed
+        int side = i ? 60 : 36;
+        IWICImagingFactory *factory = NULL;
+        IWICStream *stream = NULL;
+        IWICBitmapEncoder *encoder = NULL;
+        IWICBitmapFrameEncode *frame = NULL;
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        static uint32_t pixels[60 * 60];
+        for (int n = 0; n < side * side; n++) pixels[n] = 0xff204060;
+        bool ok = SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                             &IID_IWICImagingFactory, (void **)&factory)) &&
+            SUCCEEDED(IWICImagingFactory_CreateStream(factory, &stream)) &&
+            SUCCEEDED(IWICStream_InitializeFromMemory(stream, large[i], sizeof large[i])) &&
+            SUCCEEDED(IWICImagingFactory_CreateEncoder(factory, &GUID_ContainerFormatPng, NULL, &encoder)) &&
+            SUCCEEDED(IWICBitmapEncoder_Initialize(encoder, (IStream *)stream, WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL)) &&
+            SUCCEEDED(IWICBitmapFrameEncode_Initialize(frame, NULL)) &&
+            SUCCEEDED(IWICBitmapFrameEncode_SetSize(frame, (UINT)side, (UINT)side)) &&
+            SUCCEEDED(IWICBitmapFrameEncode_SetPixelFormat(frame, &format)) &&
+            SUCCEEDED(IWICBitmapFrameEncode_WritePixels(frame, (UINT)side, (UINT)side * 4, (UINT)(side * side * 4), (BYTE *)pixels)) &&
+            SUCCEEDED(IWICBitmapFrameEncode_Commit(frame)) && SUCCEEDED(IWICBitmapEncoder_Commit(encoder));
+        CHECK(ok);
+        sizes[i] = sizeof large[i]; // trailing zeros after IEND are harmless
+        if (frame) IWICBitmapFrameEncode_Release(frame);
+        if (encoder) IWICBitmapEncoder_Release(encoder);
+        if (stream) IWICStream_Release(stream);
+        if (factory) IWICImagingFactory_Release(factory);
+    }
+    tw_emote *mod = tw_emotes_badge(e, "moderator/1"), *emote = tw_emotes_twitch(e, "big");
+    serve(mod->url, large[0], sizes[0], 200);
+    serve(emote->url, large[1], sizes[1], 200);
+    CHECK(!hits(BADGE_URL("mod/2"))); // lazy
+    WAIT(e, tw_emote_frame(e, mod, 0).bgra && tw_emote_frame(e, emote, 0).bgra);
+    tw_frame f = tw_emote_frame(e, mod, 0);
+    CHECK(f.width == 33 && f.height == 33 && !f.next_ms && pixel(f, 0, 0) == 0xff204060 && pixel(f, 32, 32) == 0xff204060);
+    CHECK(tw_emote_frame(e, emote, 0).height == 52 && hits(BADGE_URL("mod/2")) == 1);
+    tw_emotes_close(e);
+
+    // Other pixel densities pick another size, and a missing one falls back.
+    const struct { int height; const char *url; } sizes_for[] = {
+        {28, BADGE_URL("mod/1")}, {30, BADGE_URL("mod/2")}, {56, BADGE_URL("mod/2")}, {60, BADGE_URL("mod/3")}};
+    for (size_t i = 0; i < ARRAYSIZE(sizes_for); i++) {
+        e = open_badges(CHAT_BADGES, NO_CHANNEL_BADGES, sizes_for[i].height);
+        CHECK(badge_is(e, "moderator/1", sizes_for[i].url));
+        tw_emotes_close(e);
+    }
+    // Only Twitch's own hosts, over https.
+    e = open_badges(GLOBAL_BADGE_SET(
+        BADGE_AT("evil", "1", "https://evil.com/.jtvnw.net") "," BADGE_AT("evil", "2", "https://eviljtvnw.net") ","
+        BADGE_AT("evil", "3", "http://static-cdn.jtvnw.net") "," BADGE_AT("evil", "4", "https://a.jtvnw.net@evil.com") ","
+        BADGE_AT("evil", "5", "https://a.jtvnw.net:1") "," BADGE_AT("evil", "6", "https://cdn.7tv.app") ","
+        BADGE_AT("good", "1", "https://assets.twitchcdn.net/b") ","
+        "{\"setID\":\"partial\",\"version\":\"1\",\"image1x\":\"https://evil.com/1\",\"image4x\":\"" BADGE_URL("p/3") "\"},"
+        "null,7,{}," BADGE("a/b", "1", "slash") "," BADGE("", "1", "empty")), NO_CHANNEL_BADGES, 28);
+    CHECK(e->global_badges.count == 2 && badge_is(e, "good/1", "https://assets.twitchcdn.net/b/1") &&
+          badge_is(e, "partial/1", BADGE_URL("p/3")));
+    CHECK(!tw_emotes_badge(e, "evil/1") && !tw_emotes_badge(e, "evil/2") && !tw_emotes_badge(e, "evil/3"));
+    CHECK(!tw_emotes_badge(e, "evil/4") && !tw_emotes_badge(e, "evil/5") && !tw_emotes_badge(e, "evil/6"));
+    CHECK(!strcmp(tw_emote_title(tw_emotes_badge(e, "partial/1")), "partial")); // no title at all
+    tw_emotes_close(e);
+
+    // Titles are for people; the set and version stay the key.
+#define TITLED(set, title) "{\"setID\":\"" set "\",\"version\":\"1\",\"title\":" title ",\"image1x\":\"" BADGE_URL(set "/1") "\"}"
+    e = open_badges(GLOBAL_BADGE_SET(TITLED("vip", "\"VIP\"") "," TITLED("subscriber", "\"Subscriber\"") ","
+        TITLED("blank", "\"\"") "," TITLED("none", "null") "," TITLED("number", "7")),
+        CHANNEL_BADGE_SET(TITLED("subscriber", "\"1-Month Subscrib\\u00e9r\"")), 28);
+    static const char *const titles[][2] = {{"vip/1", "VIP"}, {"subscriber/1", "1-Month Subscrib\xc3\xa9r"},
+                                            {"blank/1", "blank"}, {"none/1", "none"}, {"number/1", "number"}};
+    for (size_t i = 0; i < ARRAYSIZE(titles); i++) {
+        tw_emote *b = tw_emotes_badge(e, titles[i][0]);
+        CHECK(b && !strcmp(tw_emote_title(b), titles[i][1]) && !strcmp(b->name, titles[i][0]));
+    }
+    tw_emotes_close(e);
+#undef TITLED
+}
+
+static void test_badge_switch(void) {
+    tw_emotes *e = open_badges(CHAT_BADGES, CHANNEL_BADGE_SET(BADGE("subscriber", "0", "one")), 28);
+    serve_text(CHANNEL_BADGES_URL "2", CHANNEL_BADGE_SET(BADGE("subscriber", "0", "two")));
+    serve(BADGE_URL("one/1"), png_half_red, sizeof png_half_red, 200);
+    serve(BADGE_URL("two/1"), webp_still, sizeof webp_still, 200);
+    tw_emote *one = tw_emotes_badge(e, "subscriber/0");
+    WAIT(e, tw_emote_frame(e, one, 0).bgra);
+    CHECK(pixel(tw_emote_frame(e, one, 0), 3, 1) == 0x80800000);
+
+    int before = catalog_changes;
+    tw_emotes_room(e, "2");
+    CHECK(badge_is(e, "subscriber/0", BADGE_URL("star/1"))); // the global one meanwhile
+    CHECK(!strcmp(one->name, "subscriber/0"));               // still readable before the pump
+    WAIT(e, badge_is(e, "subscriber/0", BADGE_URL("two/1")));
+    CHECK(catalog_changes > before && hits(GLOBAL_BADGES_URL) == 1);
+    tw_emote *two = tw_emotes_badge(e, "subscriber/0");
+    CHECK(!tw_emote_frame(e, two, 0).bgra); // never the previous channel's image
+    WAIT(e, tw_emote_frame(e, two, 0).bgra);
+    CHECK(tw_emote_frame(e, two, 0).width == 8 && pixel(tw_emote_frame(e, two, 0), 7, 3) == 0x80000080);
+
+    // Back again, and the first image is still cached.
+    tw_emotes_room(e, "1");
+    WAIT(e, badge_is(e, "subscriber/0", BADGE_URL("one/1")));
+    CHECK(tw_emote_frame(e, tw_emotes_badge(e, "subscriber/0"), 0).width == 4 && hits(BADGE_URL("one/1")) == 1);
+
+    // A late answer for a channel we left is ignored.
+    hold(CHANNEL_BADGES_URL "2", true);
+    tw_emotes_room(e, "2");
+    WAIT(e, hits(CHANNEL_BADGES_URL "2") == 2);
+    tw_emotes_room(e, "3");
+    WAIT(e, e->channel_badges_loaded);
+    hold(CHANNEL_BADGES_URL "2", false);
+    settle(e, 30);
+    // Channel 3 has no badges of its own, and channel 4 does not exist.
+    CHECK(!e->channel_badges.count && badge_is(e, "subscriber/0", BADGE_URL("star/1")));
+    serve_text(CHANNEL_BADGES_URL "4", "{\"data\":{\"user\":null}}");
+    tw_emotes_room(e, "4");
+    WAIT(e, e->channel_badges_loaded && e->channel_loaded);
+    CHECK(hits(CHANNEL_BADGES_URL "4") == 1 && badge_is(e, "subscriber/0", BADGE_URL("star/1")));
+    CHECK(!tw_emotes_need_retry(e));
+    tw_emotes_close(e);
+}
+
+static void test_badge_errors(void) {
+    static const char down[] = "{\"errors\":[{\"message\":\"service error\"}],\"data\":{\"user\":null}}";
+    tw_emotes *e = open_badges(CHAT_BADGES, NO_CHANNEL_BADGES, 28);
+    // Recovers within the attempts of one load.
+    serve_text(CHANNEL_BADGES_URL "2", down);
+    AcquireSRWLockExclusive(&e->shared->lock);
+    e->shared->retry_ms = 100;
+    ReleaseSRWLockExclusive(&e->shared->lock);
+    tw_emotes_room(e, "2");
+    WAIT(e, hits(CHANNEL_BADGES_URL "2") == 1);
+    serve_text(CHANNEL_BADGES_URL "2", CHANNEL_BADGE_SET(BADGE("subscriber", "0", "two")));
+    WAIT(e, e->channel_badges_loaded);
+    CHECK(hits(CHANNEL_BADGES_URL "2") == 2 && badge_is(e, "subscriber/0", BADGE_URL("two/1")));
+    // Gives up after three, then the next room call tries again.
+    fast_retries(e);
+    serve_text(CHANNEL_BADGES_URL "3", down);
+    tw_emotes_room(e, "3");
+    WAIT(e, !e->channel_badges_loading && e->channel_loaded);
+    CHECK(hits(CHANNEL_BADGES_URL "3") == MAX_ATTEMPTS && !e->channel_badges_loaded && tw_emotes_need_retry(e));
+    serve_text(CHANNEL_BADGES_URL "3", NO_CHANNEL_BADGES);
+    tw_emotes_room(e, "3");
+    WAIT(e, e->channel_badges_loaded);
+    CHECK(!tw_emotes_need_retry(e) && hits(USER_URL "3") == 1);
+    tw_emotes_close(e);
+
+    // The same for the global set, also when the body is not what we expect.
+    static const char *const broken[] = {
+        "{\"errors\":[{\"message\":\"service error\"}],\"data\":null}", "{\"data\":{\"badges\":null}}", "<html>"};
+    for (size_t i = 0; i < ARRAYSIZE(broken); i++) {
+        reset();
+        serve_no_badges();
+        serve_text(GLOBAL_URL, "{\"emotes\":[]}");
+        serve_text(GLOBAL_BADGES_URL, broken[i]);
+        hold(GLOBAL_BADGES_URL, true);
+        e = tw_emotes_scaled("1", window, NOTIFY, 28);
+        fast_retries(e);
+        hold(GLOBAL_BADGES_URL, false);
+        WAIT(e, !e->global_badges_loading && e->channel_loaded && e->channel_badges_loaded && e->global_loaded);
+        CHECK(hits(GLOBAL_BADGES_URL) == MAX_ATTEMPTS && tw_emotes_need_retry(e));
+        serve_text(GLOBAL_BADGES_URL, CHAT_BADGES);
+        tw_emotes_room(e, "1");
+        WAIT(e, tw_emotes_badge(e, "premium/1"));
+        CHECK(!tw_emotes_need_retry(e) && hits(CHANNEL_BADGES_URL "1") == 1);
+        tw_emotes_close(e);
+    }
+
+    // Errors next to usable badges: both sets are kept, without a retry.
+    #define PARTIAL "{\"errors\":[{\"message\":\"service error\"}],\"data\":"
+    e = open_badges(PARTIAL "{\"badges\":[" BADGE("premium", "1", "prime") "]}}",
+        PARTIAL "{\"user\":{\"broadcastBadges\":[" BADGE("subscriber", "0", "own0") "]}}}", 28);
+    #undef PARTIAL
+    CHECK(badge_is(e, "premium/1", BADGE_URL("prime/1")) && badge_is(e, "subscriber/0", BADGE_URL("own0/1")));
+    CHECK(hits(GLOBAL_BADGES_URL) == 1 && hits(CHANNEL_BADGES_URL "1") == 1 && !tw_emotes_need_retry(e));
+    tw_emotes_close(e);
+}
+
 #pragma endregion
+
+static void live_badges(tw_emotes *e) {
+    tw_emote *wanted[64];
+    int count = 0, from_channel = 0;
+    const map *maps[] = {&e->channel_badges, &e->global_badges};
+    for (int m = 0; m < 2; m++)
+        for (size_t i = 0, n = 0; i < maps[m]->capacity && n < 30; i++)
+            if (maps[m]->slots[i].value) {
+                wanted[count++] = maps[m]->slots[i].value;
+                n++;
+                from_channel += !m;
+            }
+    tw_emote *own = tw_emotes_badge(e, "subscriber/0"), *mod = tw_emotes_badge(e, "moderator/1");
+    printf("badges: global %zu (loaded %d), channel %zu (loaded %d), subscriber/0 from the %s\n", e->global_badges.count,
+           e->global_badges_loaded, e->channel_badges.count, e->channel_badges_loaded,
+           own && own == map_get(&e->channel_badges, "subscriber/0") ? "channel" : "global set");
+    CHECK(e->global_badges.count > 100 && e->channel_badges.count && own && mod);
+    if (own) wanted[count++] = own;
+    if (mod) wanted[count++] = mod;
+    int height = badge_height(e->shared->target_height), shown, sized;
+    ULONGLONG start = GetTickCount64();
+    do {
+        turn(e);
+        shown = sized = 0;
+        for (int i = 0; i < count; i++) {
+            tw_frame f = tw_emote_frame(e, wanted[i], 0);
+            shown += f.bgra != NULL;
+            sized += f.bgra && f.width == height && f.height == height;
+        }
+    } while (shown < count && GetTickCount64() - start < 60000);
+    printf("badge images: %d of %d (%d from the channel) in %llu ms, %d at %dx%d\n", shown, count, from_channel,
+           GetTickCount64() - start, sized, height, height);
+    CHECK(shown == count && sized == count);
+}
 
 static int run_live(const char *channel) {
     live = true;
     ULONGLONG start = GetTickCount64();
     tw_emotes *e = tw_emotes_open(channel, window, NOTIFY);
-    while ((e->global_loading || e->channel_loading) && GetTickCount64() - start < 40000) turn(e);
+    while ((e->global_loading || e->channel_loading || e->global_badges_loading || e->channel_badges_loading) && GetTickCount64() - start < 40000) turn(e);
     printf("catalogs: %llu ms, global %zu (loaded %d), channel %zu (loaded %d)\n", GetTickCount64() - start,
            e->global.count, e->global_loaded, e->channel_emotes.count, e->channel_loaded);
     CHECK(e->global.count && e->channel_loaded);
@@ -548,9 +853,11 @@ static int run_live(const char *channel) {
     printf("images: %d of %d in %llu ms, %d animated, %d sharp, %.1f MB, %d zero-width in catalogs\n", shown, count,
            GetTickCount64() - start, animated, sharp, (double)e->cache_bytes / (1 << 20), zero_width);
     CHECK(shown == count && animated);
+    live_badges(e);
     start = GetTickCount64();
     tw_emotes_close(e);
     CHECK(GetTickCount64() - start < 100);
+    printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
 
@@ -561,7 +868,8 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--live")) return run_live(argv[2]);
     const struct { const char *name; void (*run)(void); } tests[] = {
         {"map", test_map}, {"decode", test_decode}, {"catalog", test_catalog},
-        {"failures", test_failures}, {"switch", test_switch}, {"bounds", test_bounds}};
+        {"failures", test_failures}, {"switch", test_switch}, {"bounds", test_bounds},
+        {"badges", test_badges}, {"badge-switch", test_badge_switch}, {"badge-errors", test_badge_errors}};
     for (size_t i = 0; i < ARRAYSIZE(tests); i++)
         if (argc < 2 || !strcmp(argv[1], tests[i].name)) tests[i].run();
     printf("%d checks, %d failures\n", checks, failures);

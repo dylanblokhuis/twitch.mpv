@@ -28,7 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 @end
 
-/// 7TV (global + channel) and native Twitch emotes.
+/// 7TV (global + channel) and native Twitch emotes, and Twitch chat badges.
 /// Main queue only. Callbacks arrive on the main queue, never from inside a call.
 @interface TWEmotes : NSObject
 /// Token lookups may now return something different.
@@ -36,13 +36,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// -imageForEmote: now returns an image for emotes with this key.
 @property (nonatomic, copy, nullable) void (^onImageReady)(NSString *key);
 
-/// Numeric Twitch user ID; nil leaves only global emotes. Drops the old channel's
-/// emotes and cancels all outstanding image loads. Re-request visible images.
+/// Numeric Twitch user ID; nil leaves only global emotes and badges. Drops the old
+/// channel's catalogs and cancels all outstanding image loads. Re-request visible images.
 - (void)setChannelID:(NSString *_Nullable)channelID;
 /// Exact, case-sensitive 7TV lookup. Channel emotes shadow global ones.
 - (TWEmote *_Nullable)emoteForToken:(NSString *)token;
 /// For IDs from the IRC `emotes` tag.
 - (TWEmote *)twitchEmoteWithID:(NSString *)emoteID name:(NSString *)name;
+/// For "setID/version" tokens from the IRC `badges` tag. The channel's own subscriber
+/// and cheer badges shadow global ones. `name` is a human-readable title.
+- (TWEmote *_Nullable)badgeForToken:(NSString *)token;
 /// Cached image, or nil after queueing a load. Safe to call on every draw.
 - (TWEmoteImage *_Nullable)imageForEmote:(TWEmote *)emote;
 @end

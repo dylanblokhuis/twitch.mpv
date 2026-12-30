@@ -9,7 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, copy) NSString *userID;
 @property (nonatomic, readonly, copy) NSString *messageID;
 @property (nonatomic, readonly, copy) NSString *color;      // "#RRGGBB", or "" if the user never set one
-@property (nonatomic, readonly, copy) NSArray<NSString *> *badges;                  // "moderator", "vip", ...
+@property (nonatomic, readonly, copy) NSArray<NSString *> *badges;                  // "setID/version" in tag order: "moderator/1", "subscriber/12", ...
 @property (nonatomic, readonly, copy) NSDictionary<NSValue *, NSString *> *emotes;  // NSRange in text -> emote ID
 @property (nonatomic, readonly) BOOL action;                // sent with /me
 @property (nonatomic, readonly) NSDate *date;               // server timestamp

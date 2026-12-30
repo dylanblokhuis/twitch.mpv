@@ -72,13 +72,24 @@ static NSString *ParseColor(NSString *s) {
     return s;
 }
 
+// One "setID/version", e.g. "H1Z1_1/1" or "predictions/blue-1".
+static BOOL IsBadge(NSString *s) {
+    NSUInteger length = s.length, slash = NSNotFound;
+    if (length > 128) return NO;
+    for (NSUInteger i = 0; i < length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '/') {
+            if (slash != NSNotFound) return NO;
+            slash = i;
+        } else if (c > 127 || (!isalnum(c) && c != '_' && c != '-')) return NO;
+    }
+    return slash != NSNotFound && slash > 0 && slash + 1 < length;
+}
+
 static NSArray<NSString *> *ParseBadges(NSString *tag) {
     if (!tag.length) return @[];
     NSMutableArray *badges = [NSMutableArray array];
-    Split(tag, ',', ^(NSString *badge) {
-        NSUInteger slash = Find(badge, '/', 0, badge.length);
-        if (slash != NSNotFound && slash > 0) [badges addObject:[badge substringToIndex:slash]];
-    });
+    Split(tag, ',', ^(NSString *badge) { if (IsBadge(badge)) [badges addObject:badge]; });
     return badges;
 }
 

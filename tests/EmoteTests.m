@@ -39,12 +39,42 @@ static NSMutableDictionary<NSString *, NSNumber *> *gHits;
 static NSMutableSet<NSString *> *gHeld;                    // URLs that don't answer until released
 static NSMutableSet<NSString *> *gNoLength;
 static NSInteger gInFlight, gPeak;
+static NSString *const kGQL = @"https://gql.twitch.tv/gql", *const kGlobalBadges = @"https://gql.twitch.tv/gql#badges";
+static NSString *UserBadges(NSString *channel) { return [@"https://gql.twitch.tv/gql#user:" stringByAppendingString:channel]; }
 
-@implementation Stub { BOOL _done; }
+/// NSURLSession hands a protocol the body as a stream.
+static NSData *Body(NSURLRequest *request) {
+    NSInputStream *stream = request.HTTPBodyStream;
+    if (request.HTTPBody || !stream) return request.HTTPBody;
+    NSMutableData *data = [NSMutableData data];
+    uint8_t buffer[1024];
+    NSInteger n;
+    [stream open];
+    while ((n = [stream read:buffer maxLength:sizeof buffer]) > 0) [data appendBytes:buffer length:(NSUInteger)n];
+    [stream close];
+    return data;
+}
+
+/// Every GraphQL query shares one URL, so those are told apart by their body.
+static NSString *Route(NSURLRequest *request) {
+    NSString *url = request.URL.absoluteString;
+    if (![url isEqual:kGQL]) return url;
+    NSData *data = Body(request);
+    NSDictionary *body = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    NSString *query = body[@"query"], *channel = body[@"variables"][@"id"];
+    if (![request.HTTPMethod isEqual:@"POST"] ||
+        ![[request valueForHTTPHeaderField:@"Client-ID"] isEqual:@"kimne78kx3ncx6brgo4mv6wki5h1ko"] ||
+        ![[request valueForHTTPHeaderField:@"Content-Type"] isEqual:@"application/json"]) return @"bad GraphQL request";
+    if ([query hasPrefix:@"{badges{setID "] && !channel) return kGlobalBadges;
+    if ([query hasPrefix:@"query($id:ID!){user(id:$id){broadcastBadges{setID "] && channel) return UserBadges(channel);
+    return @"bad GraphQL request";
+}
+
+@implementation Stub { BOOL _done; NSString *_route; }
 + (BOOL)canInitWithRequest:(NSURLRequest *)request { (void)request; return YES; }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
 - (void)startLoading {
-    NSString *url = self.request.URL.absoluteString;
+    NSString *url = _route = Route(self.request);
     @synchronized (gHits) {
         gHits[url] = @(gHits[url].integerValue + 1);
         gPeak = MAX(gPeak, ++gInFlight);
@@ -52,9 +82,9 @@ static NSInteger gInFlight, gPeak;
     [self poll];
 }
 - (void)poll {
-    NSString *url = self.request.URL.absoluteString;
+    NSString *url = _route;
     id body; BOOL held, noLength;
-    @synchronized (gHits) { held = [gHeld containsObject:url]; body = gBodies[url]; noLength = [gNoLength containsObject:url]; }
+    @synchronized (gHits) { held = [gHeld containsObject:url]; body = gBodies[url] ?: [url hasPrefix:kGQL] ? gBodies[kGQL] : nil; noLength = [gNoLength containsObject:url]; }
     if (_done) return;
     if (held) { [self performSelector:@selector(poll) withObject:nil afterDelay:0.005]; return; }
     [self finish];
@@ -74,6 +104,7 @@ static void Serve(NSString *url, id body) { @synchronized (gHits) { gBodies[url]
 static void Hold(NSString *url) { @synchronized (gHits) { [gHeld addObject:url]; } }
 static void Release(NSString *url) { @synchronized (gHits) { [gHeld removeObject:url]; } }
 static NSInteger Hits(NSString *url) { @synchronized (gHits) { return gHits[url].integerValue; } }
+static NSInteger InFlight(void) { @synchronized (gHits) { return gInFlight; } }
 
 #pragma mark - Fixtures
 
@@ -157,6 +188,17 @@ static NSString *Twitch(NSString *emoteID) { return [NSString stringWithFormat:@
 static void ServeGlobal(NSArray *entries) { Serve(kGlobal, JSON(@{@"emotes": entries})); }
 static void ServeUser(NSString *channel, NSArray *entries) { Serve(User(channel), JSON(@{@"emote_set": @{@"emotes": entries}})); }
 
+static NSString *BadgeFile(NSString *image, int size) {
+    return [NSString stringWithFormat:@"https://static-cdn.jtvnw.net/badges/v1/%@/%d", image, size];
+}
+static NSMutableDictionary *Badge(NSString *setID, NSString *version, NSString *title, NSString *image) {
+    return [@{@"setID": setID, @"version": version, @"title": title, @"image1x": BadgeFile(image, 1),
+              @"image2x": BadgeFile(image, 2), @"image4x": BadgeFile(image, 3)} mutableCopy];
+}
+static NSData *UserBadgesJSON(NSArray *badges) { return JSON(@{@"data": @{@"user": @{@"broadcastBadges": badges}}}); }
+static void ServeGlobalBadges(NSArray *badges) { Serve(kGlobalBadges, JSON(@{@"data": @{@"badges": badges}})); }
+static void ServeUserBadges(NSString *channel, NSArray *badges) { Serve(UserBadges(channel), UserBadgesJSON(badges)); }
+
 static TWEmotes *Make(void) {
     NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     configuration.protocolClasses = @[Stub.class];
@@ -176,6 +218,8 @@ static void Reset(void) {
         gInFlight = gPeak = 0;
     }
     ServeGlobal(@[]);
+    ServeGlobalBadges(@[]);
+    Serve(kGQL, UserBadgesJSON(@[])); // any channel without its own entry
 }
 
 #pragma mark - Tests
@@ -210,7 +254,8 @@ static void TestCatalog(void) {
     CHECK(WaitFor(3, ^BOOL { return changes == 3; }));
     [emotes setChannelID:@"../../x"]; // rejected, not requested
     Settle();
-    CHECK(changes == 3 && Hits(kGlobal) == 1 && gHits.count == 2);
+    CHECK(changes == 3 && Hits(kGlobal) == 1);
+    CHECK(Hits(kGlobalBadges) == 1 && Hits(UserBadges(@"1")) == 1 && gHits.count == 4);
 }
 
 static void TestWebPAndDedup(void) {
@@ -254,7 +299,7 @@ static void TestTwitch(void) {
     CHECK(png && !png.animated && png.size.width == 50 && Pixel([png frameAtTime:3]) == 0xff00ff00);
     CHECK(![emotes imageForEmote:[emotes twitchEmoteWithID:@"../x?y" name:@"bad"]]);
     Settle();
-    CHECK(gHits.count == 3);
+    CHECK(gHits.count == 4); // two images and both global catalogs
 }
 
 static void TestChannelSwitch(void) {
@@ -299,11 +344,11 @@ static void TestConcurrency(void) {
         [emotes imageForEmote:[emotes twitchEmoteWithID:emoteID name:@"x"]];
     }
     Settle();
-    CHECK(gPeak <= 7 && gInFlight == 6); // six images, plus the global set at startup
+    CHECK(gPeak <= 8 && gInFlight == 6); // six images, plus both global catalogs at startup
     @synchronized (gHits) { [gHeld removeAllObjects]; }
     CHECK(WaitFor(5, ^BOOL { return ready == 256; }));
     Settle();
-    CHECK(ready == 256 && gPeak <= 7);
+    CHECK(ready == 256 && gPeak <= 8);
     CHECK([emotes imageForEmote:[emotes twitchEmoteWithID:@"399" name:@"x"]]); // newest kept
     CHECK(Hits(Twitch(@"100")) == 0);                                          // oldest waiting dropped
 }
@@ -387,15 +432,162 @@ static void TestRetryAndLifetime(void) {
     CHECK(gInFlight == 0);
 }
 
+static void TestGlobalBadges(void) {
+    NSMutableDictionary *untitled = Badge(@"turbo", @"1", @"", @"turbo"), *nullTitle = Badge(@"partner", @"1", @"", @"partner");
+    nullTitle[@"title"] = NSNull.null;
+    NSMutableDictionary *only4x = Badge(@"no_audio", @"1", @"Watching without audio", @"mute");
+    only4x[@"image2x"] = NSNull.null;
+    NSMutableDictionary *only1x = Badge(@"no_video", @"1", @"Listening only", @"listen");
+    only1x[@"image2x"] = @""; only1x[@"image4x"] = @7;
+    ServeGlobalBadges(@[Badge(@"premium", @"1", @"Prime Gaming", @"prime"), Badge(@"H1Z1_1", @"1", @"H1Z1", @"h1"),
+        Badge(@"crimson-desert---crest", @"1", @"Crest", @"crest"), Badge(@"predictions", @"blue-1", @"Blue", @"blue"),
+        untitled, nullTitle, only4x, only1x, Badge(@"bad set", @"1", @"x", @"x"), Badge(@"a/b", @"1", @"x", @"x"),
+        Badge(@"empty", @"", @"x", @"x"), @"junk", NSNull.null, @{@"setID": @5}, @{@"version": @"1"}]);
+    Serve(BadgeFile(@"prime", 2), MakeImageIO(CFSTR("public.png"), 36, 36, @[[NSColor colorWithSRGBRed:0 green:0 blue:1 alpha:1]], nil));
+    TWEmotes *emotes = Make();
+    __block int changes = 0;
+    emotes.onCatalogChanged = ^{ changes++; CHECK(NSThread.isMainThread); };
+    CHECK(![emotes badgeForToken:@"premium/1"]);
+    CHECK(WaitFor(3, ^BOOL { return changes == 1; }));
+    TWEmote *prime = [emotes badgeForToken:@"premium/1"];
+    CHECK([prime.name isEqual:@"Prime Gaming"] && prime.aspectRatio == 1 && !prime.zeroWidth);
+    CHECK([prime.key isEqual:[@"badge:" stringByAppendingString:BadgeFile(@"prime", 2)]]);
+    for (NSString *token in @[@"H1Z1_1/1", @"crimson-desert---crest/1", @"predictions/blue-1"]) CHECK([emotes badgeForToken:token]);
+    CHECK([[emotes badgeForToken:@"turbo/1"].name isEqual:@"turbo"] && [[emotes badgeForToken:@"partner/1"].name isEqual:@"partner"]);
+    CHECK([[emotes badgeForToken:@"no_audio/1"].key hasSuffix:@"/mute/3"] && [[emotes badgeForToken:@"no_video/1"].key hasSuffix:@"/listen/1"]);
+    for (NSString *token in @[@"", @"/", @"premium", @"premium/", @"/1", @"premium/2", @"Premium/1", @"premium/1/1", @"premium/1 ",
+                              @"bad set/1", @"a/b/1", @"empty/"]) CHECK(![emotes badgeForToken:token]);
+    CHECK(![emotes emoteForToken:@"premium/1"]); // not something to type in chat
+    TWEmoteImage *image = Load(emotes, prime);
+    CHECK(NSEqualSizes(image.size, NSMakeSize(36, 36)) && Pixel([image frameAtTime:0]) == 0xff0000ff);
+    CHECK(Hits(kGlobalBadges) == 1 && Hits(@"bad GraphQL request") == 0);
+}
+
+static void TestChannelBadges(void) {
+    ServeGlobalBadges(@[Badge(@"subscriber", @"0", @"Subscriber", @"plain"), Badge(@"bits", @"100", @"cheer 100", @"bits"),
+                        Badge(@"moderator", @"1", @"Moderator", @"mod")]);
+    ServeUserBadges(@"1", @[Badge(@"subscriber", @"0", @"Subscriber", @"one"), Badge(@"subscriber", @"3012", @"1-Year Subscriber", @"year"),
+                            Badge(@"bits", @"100", @"cheer 100", @"mybits")]);
+    ServeUserBadges(@"2", @[Badge(@"subscriber", @"0", @"Subscriber", @"two"), Badge(@"same", @"1", @"Shared picture", @"one")]);
+    Serve(UserBadges(@"4"), JSON(@{@"data": @{@"user": NSNull.null}}));
+    Serve(BadgeFile(@"one", 2), Still(36, 36, 0xffff0000));
+    Serve(BadgeFile(@"two", 2), Still(36, 36, 0xff00ff00));
+    TWEmotes *emotes = Make();
+    __block int changes = 0;
+    emotes.onCatalogChanged = ^{ changes++; };
+    [emotes setChannelID:@"1"];
+    CHECK(WaitFor(3, ^BOOL { return changes == 2; }));
+    CHECK([[emotes badgeForToken:@"subscriber/3012"].name isEqual:@"1-Year Subscriber"]);
+    CHECK([[emotes badgeForToken:@"bits/100"].key hasSuffix:@"/mybits/2"] && [[emotes badgeForToken:@"moderator/1"].key hasSuffix:@"/mod/2"]);
+    TWEmote *first = [emotes badgeForToken:@"subscriber/0"];
+    CHECK([first.key hasSuffix:@"/one/2"] && Pixel([Load(emotes, first) frameAtTime:0]) == 0xffff0000);
+
+    // The same token is another picture in the next channel, while an equal URL is not downloaded twice.
+    [emotes setChannelID:@"2"];
+    CHECK([[emotes badgeForToken:@"subscriber/0"].key hasSuffix:@"/plain/2"] && ![emotes badgeForToken:@"subscriber/3012"]);
+    CHECK(WaitFor(3, ^BOOL { return [emotes badgeForToken:@"same/1"] != nil; }));
+    CHECK(changes == 4); // dropped, then loaded
+    TWEmote *second = [emotes badgeForToken:@"subscriber/0"];
+    CHECK(![second.key isEqual:first.key] && ![emotes imageForEmote:second]);
+    CHECK(Pixel([Load(emotes, second) frameAtTime:0]) == 0xff00ff00);
+    TWEmote *same = [emotes badgeForToken:@"same/1"];
+    CHECK([emotes imageForEmote:same] && [emotes imageForEmote:same] == [emotes imageForEmote:first] && Hits(BadgeFile(@"one", 2)) == 1);
+
+    // Neither a channel without its own badges nor an unknown user is an error.
+    for (NSString *channel in @[@"3", @"4"]) {
+        [emotes setChannelID:channel];
+        CHECK(WaitFor(3, ^BOOL { return Hits(UserBadges(channel)) == 1; }));
+        Settle();
+        CHECK([[emotes badgeForToken:@"subscriber/0"].key hasSuffix:@"/plain/2"]);
+        [emotes setChannelID:channel];
+        Settle();
+        CHECK(Hits(UserBadges(channel)) == 1); // loaded, not failed
+    }
+
+    // An answer for a channel that was left is ignored.
+    Hold(UserBadges(@"1"));
+    [emotes setChannelID:@"1"];
+    CHECK(WaitFor(3, ^BOOL { return Hits(UserBadges(@"1")) == 2; }));
+    [emotes setChannelID:nil];
+    Settle(); // past the notification for leaving, if any
+    int settled = changes;
+    Release(UserBadges(@"1"));
+    CHECK(WaitFor(3, ^BOOL { return InFlight() == 0; }));
+    Settle();
+    CHECK(changes == settled && Hits(UserBadges(@"1")) == 2); // neither announced nor retried
+    CHECK([[emotes badgeForToken:@"subscriber/0"].key hasSuffix:@"/plain/2"] && Hits(kGlobalBadges) == 1);
+}
+
+static void TestBadgeRetry(void) {
+    NSArray *errors = @[@{@"message": @"service timeout"}];
+    Serve(kGlobalBadges, JSON(@{@"errors": errors, @"data": @{@"badges": NSNull.null}})); // all with HTTP 200
+    Serve(UserBadges(@"1"), JSON(@{@"errors": errors, @"data": @{@"user": @{@"broadcastBadges": NSNull.null}}}));
+    Serve(UserBadges(@"2"), JSON(@{@"errors": errors, @"data": @{@"user": NSNull.null}}));
+    TWEmotes *emotes = Make();
+    emotes.catalogRetryDelay = 0.6;
+    [emotes setChannelID:@"1"];
+    WaitFor(3, ^BOOL { return Hits(kGlobalBadges) == 3 && Hits(UserBadges(@"1")) == 3; });
+    Settle();
+    CHECK(Hits(kGlobalBadges) == 3 && Hits(UserBadges(@"1")) == 3); // bounded
+    CHECK(Hits(kGlobal) == 1);                                      // 7TV is independent
+    ServeGlobalBadges(@[Badge(@"premium", @"1", @"Prime Gaming", @"prime")]);
+    ServeUserBadges(@"1", @[Badge(@"subscriber", @"0", @"Subscriber", @"one")]);
+    CHECK(WaitFor(3, ^BOOL { return [emotes badgeForToken:@"premium/1"] && [emotes badgeForToken:@"subscriber/0"]; }));
+    // A quick retry recovers too, also when the error hides the whole user.
+    emotes.retryDelay = 0.1;
+    [emotes setChannelID:@"2"];
+    CHECK(WaitFor(3, ^BOOL { return Hits(UserBadges(@"2")) == 1; }));
+    ServeUserBadges(@"2", @[Badge(@"subscriber", @"0", @"Subscriber", @"two")]);
+    CHECK(WaitFor(3, ^BOOL { return [[emotes badgeForToken:@"subscriber/0"].key hasSuffix:@"/two/2"]; }));
+
+    // Errors next to usable badges: both sets are kept, without a retry.
+    Serve(kGlobalBadges, JSON(@{@"errors": errors, @"data": @{@"badges": @[Badge(@"vip", @"1", @"VIP", @"vip")]}}));
+    Serve(UserBadges(@"3"), JSON(@{@"errors": errors, @"data": @{@"user": @{@"broadcastBadges":
+        @[Badge(@"subscriber", @"0", @"Subscriber", @"three")]}}}));
+    NSInteger before = Hits(kGlobalBadges);
+    TWEmotes *partial = Make();
+    [partial setChannelID:@"3"];
+    CHECK(WaitFor(3, ^BOOL { return [partial badgeForToken:@"vip/1"] && [partial badgeForToken:@"subscriber/0"]; }));
+    Settle();
+    CHECK(Hits(kGlobalBadges) == before + 1 && Hits(UserBadges(@"3")) == 1);
+}
+
+static void TestBadgeHosts(void) {
+    NSMutableArray *badges = [NSMutableArray array];
+    NSArray *bad = @[@"http://static-cdn.jtvnw.net/x", @"https://evil.example/x", @"https://eviljtvnw.net/x", @"https://jtvnw.net.evil.example/x",
+                     @"https://static-cdn.jtvnw.net@evil.example/x", @"file:///etc/passwd", @"//static-cdn.jtvnw.net/x", @"", @"https://"];
+    for (NSString *url in bad) {
+        NSMutableDictionary *badge = Badge(@"bad", @(badges.count).stringValue, @"x", @"x");
+        badge[@"image1x"] = badge[@"image2x"] = badge[@"image4x"] = url;
+        [badges addObject:badge];
+    }
+    NSMutableDictionary *mixed = Badge(@"mixed", @"1", @"x", @"safe"), *cdn = Badge(@"cdn", @"1", @"x", @"x");
+    mixed[@"image2x"] = @"https://evil.example/x"; // skipped in favour of the next size
+    cdn[@"image2x"] = @"https://assets.twitchcdn.net/x";
+    ServeGlobalBadges([badges arrayByAddingObjectsFromArray:@[mixed, cdn]]);
+    TWEmotes *emotes = Make();
+    CHECK(WaitFor(3, ^BOOL { return [emotes badgeForToken:@"cdn/1"] != nil; }));
+    CHECK([[emotes badgeForToken:@"mixed/1"].key isEqual:[@"badge:" stringByAppendingString:BadgeFile(@"safe", 3)]]);
+    for (NSUInteger i = 0; i < bad.count; i++) CHECK(![emotes badgeForToken:[@"bad/" stringByAppendingString:@(i).stringValue]]);
+}
+
 #pragma mark - Live
 
 static int Live(NSString *channel, NSString *sheet) {
     TWEmotes *emotes = [TWEmotes new];
+    emotes.cacheLimit = 256 << 20; // the sample is held all at once; long animations can exceed the default
     __block int changes = 0;
     emotes.onCatalogChanged = ^{ changes++; };
     [emotes setChannelID:channel];
-    CHECK(WaitFor(30, ^BOOL { return changes == 2; }));
-    NSDictionary *global = [emotes valueForKey:@"_global"], *own = [emotes valueForKey:@"_channel"];
+    NSDictionary<NSString *, TWEmote *> *(^entries)(NSString *) = ^(NSString *catalog) {
+        return [emotes valueForKeyPath:[catalog stringByAppendingString:@".entries"]];
+    };
+    CHECK(WaitFor(30, ^BOOL {
+        return entries(@"_global") && entries(@"_channel") && entries(@"_globalBadges") && entries(@"_channelBadges");
+    }));
+    NSDictionary *global = entries(@"_global"), *own = entries(@"_channel");
+    NSDictionary<NSString *, TWEmote *> *globalBadges = entries(@"_globalBadges"), *ownBadges = entries(@"_channelBadges");
+    CHECK(changes == !!global.count + !!own.count + !!globalBadges.count + !!ownBadges.count);
     printf("7TV: %lu global, %lu channel emotes\n", (unsigned long)global.count, (unsigned long)own.count);
     CHECK(global.count && own.count && [emotes emoteForToken:@"SnowTime"].zeroWidth);
 
@@ -426,6 +618,31 @@ static int Live(NSString *channel, NSString *sheet) {
     printf("%lu images (%d animated) in %.2fs, %.1f MB decoded\n", (unsigned long)wanted.count, animated,
            -start.timeIntervalSinceNow, emotes.cacheBytes / 1048576.0);
     CHECK(animated > 0 && [emotes imageForEmote:wanted[wanted.count > 7 ? 7 : 0]].animated);
+
+    printf("Twitch: %lu global, %lu channel badges\n", (unsigned long)globalBadges.count, (unsigned long)ownBadges.count);
+    CHECK(globalBadges.count && ownBadges.count);
+    NSMutableArray<NSString *> *tokens = [NSMutableArray arrayWithObjects:@"moderator/1", @"vip/1", @"premium/1", @"turbo/1",
+        @"partner/1", @"no_audio/1", @"sub-gifter/50", @"touch-grass/1", nil];
+    for (NSString *token in tokens) CHECK(globalBadges[token]);
+    [tokens addObjectsFromArray:[ownBadges.allKeys sortedArrayUsingSelector:@selector(compare:)]];
+    CHECK(WaitFor(60, ^BOOL {
+        BOOL all = YES;
+        for (NSString *token in tokens) {
+            TWEmote *badge = [emotes badgeForToken:token];
+            if (badge && ![emotes imageForEmote:badge]) all = NO;
+        }
+        return all;
+    }));
+    NSUInteger decoded = 0;
+    for (NSString *token in tokens) {
+        TWEmote *badge = [emotes badgeForToken:token];
+        TWEmoteImage *image = badge ? [emotes imageForEmote:badge] : nil;
+        CHECK(!ownBadges[token] || badge == ownBadges[token]);
+        CHECK(NSEqualSizes(image.size, NSMakeSize(36, 36)));
+        decoded += image != nil;
+        printf("  %-20s %3.0fx%-3.0f %s\n", token.UTF8String, image.size.width, image.size.height, badge.name.UTF8String);
+    }
+    printf("%lu of %lu badge images decoded\n%d checks, %d failures\n", (unsigned long)decoded, (unsigned long)tokens.count, gChecks, gFailures);
 
     if (sheet) { // each emote at t=0 above the same emote at t=0.4s
         const int columns = 12, cell = 90;
@@ -460,6 +677,8 @@ int main(int argc, char **argv) {
             {"catalog", TestCatalog}, {"webp + dedup", TestWebPAndDedup}, {"twitch gif/png", TestTwitch},
             {"channel switch", TestChannelSwitch}, {"concurrency", TestConcurrency}, {"limits", TestLimits},
             {"cache eviction", TestCacheEviction}, {"retry + lifetime", TestRetryAndLifetime},
+            {"global badges", TestGlobalBadges}, {"channel badges", TestChannelBadges},
+            {"badge retry", TestBadgeRetry}, {"badge hosts", TestBadgeHosts},
         };
         for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
             Reset();

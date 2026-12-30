@@ -10,9 +10,30 @@ static const NSUInteger kHistoryLimit = 350;
 @property (nonatomic) TWEmotes *emotes;
 @property (nonatomic) BOOL animate;
 - (void)enumerateIn:(NSRect)area block:(void (^)(TWChatRow *))block;
+- (void)updateHover;
+- (void)clearHover;
 @end
 
-@implementation TWTranscript
+static NSDictionary *HoverAttributes(void) {
+    static NSDictionary *attributes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
+        style.alignment = NSTextAlignmentCenter;
+        style.lineBreakMode = NSLineBreakByTruncatingTail;
+        attributes = @{NSFontAttributeName:[NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
+                       NSForegroundColorAttributeName:TWText(), NSParagraphStyleAttributeName:style};
+    });
+    return attributes;
+}
+
+@implementation TWTranscript {
+    NSTrackingArea *_tracking;
+    BOOL _pointerInside;
+    // The name being shown, its badge or emote, and where the pill is drawn.
+    NSString *_hoverText;
+    NSRect _hoverTarget, _hoverPill;
+}
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isOpaque { return YES; }
@@ -36,17 +57,93 @@ static const NSUInteger kHistoryLimit = 350;
     [self enumerateIn:dirty block:^(TWChatRow *row) {
         [row drawInRect:dirty emotes:self.emotes atTime:time];
     }];
+    if (_hoverText && NSIntersectsRect(_hoverPill, dirty)) [self drawHover];
+}
+
+- (void)drawHover {
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(_hoverPill, 0.5, 0.5)
+                                                         xRadius:6.5 yRadius:6.5];
+    [TWColor(0x23232A) setFill];
+    [path fill];
+    [TWColor(0x4A4A55) setStroke];
+    [path stroke];
+    CGFloat height = ceil([_hoverText sizeWithAttributes:HoverAttributes()].height);
+    NSRect text = NSInsetRect(_hoverPill, 8, 0);
+    text.origin.y += round((NSHeight(text) - height) / 2);
+    text.size.height = height;
+    [_hoverText drawInRect:text withAttributes:HoverAttributes()];
+}
+
+// AppKit's own tooltips wait over a second, and only ask again when the pointer
+// enters another registered rect. Track the pointer and draw the name instead.
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) return; // NSTrackingInVisibleRect follows scrolling and resizing
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+          owner:self userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+
+- (void)mouseMoved:(NSEvent *)event {
+    _pointerInside = YES;
+    [self hoverAt:event.locationInWindow];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    _pointerInside = NO;
+    [self clearHover];
+}
+
+// Rows can move under a resting pointer.
+- (void)updateHover {
+    if (_pointerInside && self.window) [self hoverAt:self.window.mouseLocationOutsideOfEventStream];
+    else [self clearHover];
+}
+
+- (void)clearHover { [self showHover:nil target:NSZeroRect]; }
+
+- (void)hoverAt:(NSPoint)location {
+    NSPoint pos = [self convertPoint:location fromView:nil];
+    NSRect target = NSZeroRect;
+    NSString *text = nil;
+    // Tracking areas ignore views on top, such as "Jump to latest" or a scroller.
+    NSView *content = self.window.contentView;
+    if (NSPointInRect(pos, self.visibleRect) &&
+        [content hitTest:[content.superview convertPoint:location fromView:nil]] == self)
+        text = [[self rowAt:pos] toolTipAtPoint:pos rect:&target];
+    [self showHover:text target:target];
+}
+
+- (void)showHover:(NSString *)text target:(NSRect)target {
+    NSRect pill = NSZeroRect, visible = self.visibleRect;
+    if (text.length && NSIntersectsRect(target, visible)) {
+        CGFloat width = ceil([text sizeWithAttributes:HoverAttributes()].width) + 20;
+        pill.size = NSMakeSize(MIN(floor(NSWidth(visible)) - 12, MAX(34, width)), 26);
+        CGFloat left = NSMinX(visible) + 6;
+        CGFloat right = MAX(left, NSMaxX(visible) - NSWidth(pill) - 6);
+        pill.origin.x = MIN(right, MAX(left, round(NSMidX(target) - NSWidth(pill) / 2)));
+        pill.origin.y = NSMinY(target) - NSHeight(pill) - 5;
+        if (NSMinY(pill) < NSMinY(visible) + 4) pill.origin.y = NSMaxY(target) + 5;
+    } else {
+        text = nil;
+        target = NSZeroRect;
+    }
+    if ((text == _hoverText || [text isEqualToString:_hoverText]) &&
+        NSEqualRects(target, _hoverTarget) && NSEqualRects(pill, _hoverPill)) return;
+    if (_hoverText) [self setNeedsDisplayInRect:_hoverPill];
+    _hoverText = [text copy];
+    _hoverTarget = target;
+    _hoverPill = pill;
+    if (_hoverText) [self setNeedsDisplayInRect:_hoverPill];
 }
 
 - (TWChatRow *)rowAt:(NSPoint)point {
     __block TWChatRow *hit = nil;
     [self enumerateIn:NSMakeRect(point.x, point.y, 1, 0.1) block:^(TWChatRow *row) { hit = row; }];
     return hit;
-}
-
-- (NSString *)view:(NSView *)view stringForToolTip:(NSToolTipTag)tag point:(NSPoint)point userData:(void *)data {
-    TWChatRow *row = [self rowAt:point];
-    return [row emoteNameAtPoint:point];
 }
 
 - (NSMenu *)menuForEvent:(NSEvent *)event {
@@ -198,6 +295,7 @@ static const NSUInteger kHistoryLimit = 350;
     _animation = nil;
     [_incoming removeAllObjects];
     [_document.rows removeAllObjects];
+    [_document clearHover];
     _document.needsDisplay = YES;
     _following = YES;
     _jump.hidden = YES;
@@ -210,6 +308,7 @@ static const NSUInteger kHistoryLimit = 350;
     [_animation invalidate];
     _animation = nil;
     if (_active) [self refresh];
+    else [_document clearHover];
 }
 
 - (void)append:(TWChatMessage *)message {
@@ -270,17 +369,15 @@ static const NSUInteger kHistoryLimit = 350;
     }
     CGFloat viewport = _scroll.contentSize.height;
     height = MAX(viewport, height + 8);
-    if (!NSEqualSizes(_document.frame.size,NSMakeSize(width,height))) {
+    if (!NSEqualSizes(_document.frame.size, NSMakeSize(width, height)))
         [_document setFrameSize:NSMakeSize(width, height)];
-        [_document removeAllToolTips];
-        [_document addToolTipRect:_document.bounds owner:_document userData:NULL];
-    }
     if (_following) y = height - viewport;
     else if (anchor) y = [rows containsObject:anchor] ? anchor.top + offset : 0;
     [_scroll.contentView scrollToPoint:NSMakePoint(0, MAX(0, MIN(y, height - viewport)))];
     [_scroll reflectScrolledClipView:_scroll.contentView];
     _following = NSMaxY(_scroll.contentView.bounds) >= height - 3;
     _jump.hidden = _following;
+    [_document updateHover];
     _document.needsDisplay = YES;
     _status.hidden = _connected && rows.count > 0;
     if (hadRows != (rows.count > 0)) self.needsLayout = YES;
@@ -293,6 +390,7 @@ static const NSUInteger kHistoryLimit = 350;
     if (_updating || !_active) return;
     _following = NSMaxY(_scroll.contentView.bounds) >= NSHeight(_document.bounds) - 3;
     _jump.hidden = _following;
+    [_document updateHover];
     if (_following && _incoming.count) [self scheduleBatch];
     [self scheduleAnimation];
 }

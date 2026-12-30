@@ -32,7 +32,7 @@ The executable runs on its own. It needs no separate mpv installation, Python, S
 | Dismiss the current panel or exit full screen | Esc | Esc |
 | Back to live chat | End or **Jump to latest** | End or **Jump to latest** |
 
-Chat is anonymous and read-only. Scroll up to hold a message in place, or right-click a message to copy it. The player remembers up to 350 messages plus 350 pending arrivals while you read history. Twitch emotes and the current room’s global and channel 7TV emotes display inline, including animations and zero-width overlays. The player downloads images as it needs them. Long or unusually large animations can fall back to a still frame to keep memory bounded. Chat stays live while the video is paused.
+Chat is anonymous and read-only. Scroll up to hold a message in place, hover an emote or badge to see its name, or right-click to copy a message or emote name. The player remembers up to 350 messages plus 350 pending arrivals while you read history. Twitch chat badges, the channel’s own subscriber and cheer icons, Twitch emotes and the current room’s global and channel 7TV emotes display inline, including animations and zero-width overlays. The player downloads images as it needs them. Long or unusually large animations can fall back to a still frame to keep memory bounded. Chat stays live while the video is paused.
 
 Switching quality returns to the live edge. It keeps the same mpv core and chat connection. On Windows, minimizing the window or opening the channel field suspends video presentation and chat drawing while playback continues. The app retries temporary playback interruptions, with a manual **Retry** if they persist. If opening a different channel fails, press **Esc** to return to the current session.
 

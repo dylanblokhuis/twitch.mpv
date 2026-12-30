@@ -17,6 +17,7 @@ enum {
     MAX_TWITCH_EMOTES = 16384,
     MAX_FAILED = 1024,
     MAX_URL = 512,
+    MAX_BADGE_ID = 128,
     CACHE_BYTES = 96 << 20,
     READY_BYTES = 24 << 20, // decoded but not pumped; workers pause above this
     WORKERS = 4,
@@ -29,8 +30,10 @@ enum {
 
 struct tw_emote {
     char *name, *key, *url; // key identifies the image; aliases share it
+    char *title;            // the name, except for badges
     double aspect;
     bool zero_width;
+    bool badge;             // drawn smaller than an emote; name is "<set>/<version>"
     char text[];
 };
 
@@ -104,15 +107,17 @@ static void map_free(map *m, void (*free_value)(void *)) {
 #pragma region Catalog parsing (worker)
 
 static tw_emote *emote_new(const char *name, const char *prefix, const char *id, const char *url,
-                           double aspect, bool zero_width) {
+                           double aspect, bool zero_width, const char *title) {
+    size_t title_size = title ? strlen(title) + 1 : 0;
     size_t name_size = strlen(name) + 1, key_size = strlen(prefix) + strlen(id) + 1, url_size = strlen(url) + 1;
-    tw_emote *emote = malloc(sizeof *emote + name_size + key_size + url_size);
+    tw_emote *emote = malloc(sizeof *emote + name_size + key_size + url_size + title_size);
     if (!emote) return NULL;
     *emote = (tw_emote){.aspect = aspect, .zero_width = zero_width};
     emote->name = memcpy(emote->text, name, name_size);
     emote->key = emote->name + name_size;
     snprintf(emote->key, key_size, "%s%s", prefix, id);
     emote->url = memcpy(emote->key + key_size, url, url_size);
+    emote->title = title ? memcpy(emote->url + url_size, title, title_size) : emote->name;
     return emote;
 }
 
@@ -159,11 +164,11 @@ static bool ends_with(const char *s, size_t length, const char *tail) {
     return length > n && !_strnicmp(s + length - n, tail, n);
 }
 
-static bool allowed_url(const char *url) {
+static bool allowed_url(const char *url, const char *domain, const char *other_domain) {
     if (strncmp(url, "https://", 8)) return false;
     const char *host = url + 8;
     size_t length = strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-");
-    return host[length] == '/' && (ends_with(host, length, ".7tv.app") || ends_with(host, length, ".7tv.io"));
+    return host[length] == '/' && (ends_with(host, length, domain) || ends_with(host, length, other_domain));
 }
 
 static void parse_emotes(const cJSON *entries, map *out, int target) {
@@ -177,7 +182,7 @@ static void parse_emotes(const cJSON *entries, map *out, int target) {
         const char *file = pick_file(files, target), *base = string_field(host, "url");
         char url[MAX_URL];
         int length = snprintf(url, sizeof url, "%s%s/%s", strncmp(base, "//", 2) ? "" : "https:", base, file ? file : "");
-        if (!file || length < 0 || length >= (int)sizeof url || !allowed_url(url)) continue;
+        if (!file || length < 0 || length >= (int)sizeof url || !allowed_url(url, ".7tv.app", ".7tv.io")) continue;
         double aspect = 1;
         const cJSON *item;
         cJSON_ArrayForEach(item, files) {
@@ -188,17 +193,81 @@ static void parse_emotes(const cJSON *entries, map *out, int target) {
             }
         }
         // The set entry's flag is authoritative; data.flags (1 << 8) is only a recommendation.
-        tw_emote *emote = emote_new(name, "7tv:", id, url, aspect, int_field(active, "flags") & 1);
+        tw_emote *emote = emote_new(name, "7tv:", id, url, aspect, int_field(active, "flags") & 1, NULL);
         void *duplicate = NULL;
         if (emote && !map_set(out, emote->name, emote, &duplicate)) free(emote);
         free(duplicate);
     }
 }
 
+// Badges are 18 DIP squares next to emotes of 28 DIP.
+static int badge_height(int target) {
+    int height = (target * 18 + 14) / 28;
+    return height > 1 ? height : 1;
+}
+
+static bool valid_badge(const char *badge) {
+    static const char allowed[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    size_t set = strspn(badge, allowed);
+    if (!set || badge[set] != '/') return false;
+    size_t version = strspn(badge + set + 1, allowed);
+    return version && !badge[set + 1 + version] && set + 1 + version <= MAX_BADGE_ID;
+}
+
+// Smallest image that is sharp at the given height, else the next best one.
+static const char *pick_badge(const cJSON *badge, int height) {
+    static const char *const order[][3] = {
+        {"image1x", "image2x", "image4x"}, {"image2x", "image4x", "image1x"}, {"image4x", "image2x", "image1x"}};
+    int size = height <= 18 ? 0 : height <= 36 ? 1 : 2;
+    for (int i = 0; i < 3; i++) {
+        const char *url = string_field(badge, order[size][i]);
+        if (strlen(url) < MAX_URL && allowed_url(url, ".jtvnw.net", ".twitchcdn.net")) return url;
+    }
+    return NULL;
+}
+
+static void parse_badges(const cJSON *entries, map *out, int height) {
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry, entries) {
+        if (out->count >= MAX_CATALOG_EMOTES) break;
+        char id[MAX_BADGE_ID + 2];
+        const char *set = string_field(entry, "setID"), *title = string_field(entry, "title");
+        int length = snprintf(id, sizeof id, "%s/%s", set, string_field(entry, "version"));
+        const char *url = pick_badge(entry, height);
+        if (!url || length < 0 || length >= (int)sizeof id || !valid_badge(id)) continue;
+        // Every channel has its own subscriber/0, so only the URL identifies the image.
+        tw_emote *emote = emote_new(id, "badge:", url, url, 1, false, *title ? title : set);
+        if (!emote) continue;
+        emote->badge = true;
+        void *duplicate = NULL;
+        if (!map_set(out, emote->name, emote, &duplicate)) free(emote);
+        free(duplicate);
+    }
+}
+
+// GraphQL reports failures with status 200. False means try again later.
+static bool parse_badge_response(const cJSON *root, bool channel, map *out, int height) {
+    const cJSON *data = field(root, "data"), *errors = field(root, "errors"), *entries;
+    if (channel) {
+        const cJSON *user = field(data, "user");
+        entries = field(user, "broadcastBadges");
+        // No such user, or a channel without badges: an empty set.
+        if ((!errors || cJSON_IsNull(errors)) && (cJSON_IsNull(user) || cJSON_IsNull(entries))) return true;
+    } else {
+        entries = field(data, "badges");
+    }
+    if (!cJSON_IsArray(entries)) return false; // usable badges count even next to errors
+    parse_badges(entries, out, height);
+    return true;
+}
+
 #pragma endregion
 #pragma region Workers
 
-typedef enum { GLOBAL, CHANNEL, IMAGE } job_kind;
+typedef enum { GLOBAL, CHANNEL, GLOBAL_BADGES, CHANNEL_BADGES, IMAGE } job_kind;
+
+static bool for_channel(job_kind kind) { return kind == CHANNEL || kind == CHANNEL_BADGES; }
+static bool for_everyone(job_kind kind) { return kind == GLOBAL || kind == GLOBAL_BADGES; }
 
 // Owned by the queue, then one worker, then the finished list, then the UI thread.
 typedef struct job {
@@ -208,6 +277,8 @@ typedef struct job {
     uint64_t wanted;  // higher is served first
     ULONGLONG due;
     char url[MAX_URL];
+    char post[320];   // badge catalogs: the GraphQL request
+    int fit_height;   // IMAGE: physical height it is drawn at
     char *key;        // IMAGE: points into the cache entry, UI thread only
     // Result
     bool ok, cancelled;
@@ -276,7 +347,7 @@ static bool is_transient(int status) {
 
 static bool is_stale(shared *s, const job *j) {
     AcquireSRWLockShared(&s->lock);
-    bool stale = s->closed || (j->kind == CHANNEL && j->generation != s->generation);
+    bool stale = s->closed || (for_channel(j->kind) && j->generation != s->generation);
     ReleaseSRWLockShared(&s->lock);
     return stale;
 }
@@ -285,15 +356,24 @@ static void run_job(shared *s, job *j) {
     size_t length = 0;
     j->attempts++;
     j->status = 0;
-    unsigned char *body = tw_http(j->url, NULL, NULL, j->kind == IMAGE ? MAX_FILE_BYTES : MAX_CATALOG_BYTES,
-                                  &length, &j->status);
+    bool badges = j->kind == GLOBAL_BADGES || j->kind == CHANNEL_BADGES;
+    unsigned char *body = tw_http(j->url, badges ? j->post : NULL,
+                                  badges ? "Client-ID: kimne78kx3ncx6brgo4mv6wki5h1ko" : NULL,
+                                  j->kind == IMAGE ? MAX_FILE_BYTES : MAX_CATALOG_BYTES, &length, &j->status);
     if (!body && GetLastError() == ERROR_FILE_TOO_LARGE) j->status = 413;
     bool success = body && j->status / 100 == 2;
     if (is_stale(s, j)) {
         // Nobody wants it; skip the parsing.
     } else if (j->kind == IMAGE) {
         j->ok = success && tw_image_decode(body, length, &j->image);
-        if (j->ok) tw_image_fit(&j->image, s->target_height);
+        if (j->ok) tw_image_fit(&j->image, j->fit_height);
+    } else if (badges) {
+        if (success) {
+            cJSON *root = cJSON_ParseWithLength((const char *)body, length);
+            j->ok = parse_badge_response(root, j->kind == CHANNEL_BADGES, &j->emotes, badge_height(s->target_height));
+            cJSON_Delete(root);
+            if (!j->ok) j->status = 503;
+        }
     } else if (success) {
         cJSON *root = cJSON_ParseWithLength((const char *)body, length);
         j->ok = cJSON_IsObject(root);
@@ -329,7 +409,7 @@ static unsigned __stdcall worker(void *context) {
             break;
         }
         bool retry = !j->ok && is_transient(j->status) && j->attempts < MAX_ATTEMPTS;
-        j->cancelled = retry && j->kind != GLOBAL && j->generation != s->generation;
+        j->cancelled = retry && !for_everyone(j->kind) && j->generation != s->generation;
         if (retry && !j->cancelled && s->queued < (int)ARRAYSIZE(s->queue)) {
             j->due = GetTickCount64() + (ULONGLONG)s->retry_ms * j->attempts * j->attempts;
             s->queue[s->queued++] = j;
@@ -381,9 +461,11 @@ struct tw_emotes {
     shared *shared;
     char channel[24];
     map global, channel_emotes, twitch;
+    map global_badges, channel_badges; // "<set>/<version>" -> tw_emote
     // Catalogs replaced since the last pump, and those the last pump told the caller about.
     struct retired { struct retired *next; map emotes; } *retired, *condemned;
     bool global_loaded, global_loading, channel_loaded, channel_loading;
+    bool global_badges_loaded, global_badges_loading, channel_badges_loaded, channel_badges_loading;
     bool changed;
     map cache; // key -> cached
     size_t cache_bytes, cache_limit, failed;
@@ -422,6 +504,28 @@ static job *job_new(job_kind kind, const char *url) {
     return j;
 }
 
+static job *badge_job(job_kind kind, const char *channel) {
+#define BADGE_FIELDS "{setID version title image1x:imageURL(size:NORMAL) image2x:imageURL(size:DOUBLE) image4x:imageURL(size:QUADRUPLE)}"
+    job *j = job_new(kind, "https://gql.twitch.tv/gql");
+    if (!j) return NULL;
+    if (kind == GLOBAL_BADGES)
+        snprintf(j->post, sizeof j->post, "{\"query\":\"{badges" BADGE_FIELDS "}\"}");
+    else
+        snprintf(j->post, sizeof j->post, "{\"query\":\"query($id:ID!){user(id:$id){broadcastBadges" BADGE_FIELDS
+                 "}}\",\"variables\":{\"id\":\"%s\"}}", channel); // digits only
+    return j;
+#undef BADGE_FIELDS
+}
+
+static job *image_job(tw_emotes *e, const tw_emote *emote) {
+    job *j = job_new(IMAGE, emote->url);
+    if (!j) return NULL;
+    int height = e->shared->target_height;
+    j->fit_height = emote->badge ? badge_height(height) : height;
+    j->wanted = ++e->use;
+    return j;
+}
+
 static bool enqueue(shared *s, job *j) {
     if (!j) return false;
     AcquireSRWLockExclusive(&s->lock);
@@ -439,6 +543,8 @@ static bool enqueue(shared *s, job *j) {
 static void load_global(tw_emotes *e) {
     if (!e->global_loaded && !e->global_loading)
         e->global_loading = enqueue(e->shared, job_new(GLOBAL, "https://7tv.io/v3/emote-sets/global"));
+    if (!e->global_badges_loaded && !e->global_badges_loading)
+        e->global_badges_loading = enqueue(e->shared, badge_job(GLOBAL_BADGES, NULL));
 }
 
 static void load_channel(tw_emotes *e) {
@@ -446,6 +552,8 @@ static void load_channel(tw_emotes *e) {
     snprintf(url, sizeof url, "https://7tv.io/v3/users/twitch/%s", e->channel);
     if (*e->channel && !e->channel_loaded && !e->channel_loading)
         e->channel_loading = enqueue(e->shared, job_new(CHANNEL, url));
+    if (*e->channel && !e->channel_badges_loaded && !e->channel_badges_loading)
+        e->channel_badges_loading = enqueue(e->shared, badge_job(CHANNEL_BADGES, e->channel));
 }
 
 static void forget(tw_emotes *e, cached *c) {
@@ -507,6 +615,8 @@ void tw_emotes_close(tw_emotes *e) {
     map_free(&e->global, free);
     map_free(&e->channel_emotes, free);
     map_free(&e->twitch, free);
+    map_free(&e->global_badges, free);
+    map_free(&e->channel_badges, free);
     free_retired(&e->retired);
     free_retired(&e->condemned);
     map_free(&e->cache, free_cached);
@@ -515,7 +625,9 @@ void tw_emotes_close(tw_emotes *e) {
 
 bool tw_emotes_need_retry(const tw_emotes *e) {
     return e && ((!e->global_loaded && !e->global_loading) ||
-        (e->channel[0] && !e->channel_loaded && !e->channel_loading));
+        (!e->global_badges_loaded && !e->global_badges_loading) ||
+        (e->channel[0] && ((!e->channel_loaded && !e->channel_loading) ||
+                           (!e->channel_badges_loaded && !e->channel_badges_loading))));
 }
 
 void tw_emotes_room(tw_emotes *e, const char *channel_id) {
@@ -525,12 +637,14 @@ void tw_emotes_room(tw_emotes *e, const char *channel_id) {
     if (strcmp(channel_id, e->channel)) {
         snprintf(e->channel, sizeof e->channel, "%s", channel_id);
         e->channel_loaded = e->channel_loading = false;
+        e->channel_badges_loaded = e->channel_badges_loading = false;
         retire(e, &e->channel_emotes);
         retire(e, &e->twitch);
+        retire(e, &e->channel_badges);
         AcquireSRWLockExclusive(&s->lock);
         s->generation++;
         for (int i = s->queued; i-- > 0;) {
-            if (s->queue[i]->kind == GLOBAL) continue;
+            if (for_everyone(s->queue[i]->kind)) continue;
             job *j = unqueue(s, i);
             if (j->kind == IMAGE) forget(e, map_get(&e->cache, j->key));
             job_free(j);
@@ -596,22 +710,25 @@ static void store_image(tw_emotes *e, cached *c, tw_image *image) {
     e->cache_bytes += tw_image_bytes(&c->image);
 }
 
+static void apply_catalog(tw_emotes *e, job *j, map *catalog, bool *loaded, bool *loading) {
+    *loading = false;
+    if (!j->ok) return; // the next tw_emotes_room tries again
+    *loaded = true;
+    *catalog = j->emotes;
+    e->changed |= j->emotes.count > 0;
+    j->emotes = (map){0};
+}
+
 static void apply(tw_emotes *e, job *j, unsigned generation) {
+    if (for_channel(j->kind) && j->generation != generation) return;
     if (j->kind == GLOBAL) {
-        e->global_loading = false;
-        if (!j->ok) return; // the next tw_emotes_room tries again
-        e->global_loaded = true;
-        e->global = j->emotes;
-        e->changed |= j->emotes.count > 0;
-        j->emotes = (map){0};
+        apply_catalog(e, j, &e->global, &e->global_loaded, &e->global_loading);
     } else if (j->kind == CHANNEL) {
-        if (j->generation != generation) return;
-        e->channel_loading = false;
-        if (!j->ok) return;
-        e->channel_loaded = true;
-        e->channel_emotes = j->emotes;
-        e->changed |= j->emotes.count > 0;
-        j->emotes = (map){0};
+        apply_catalog(e, j, &e->channel_emotes, &e->channel_loaded, &e->channel_loading);
+    } else if (j->kind == GLOBAL_BADGES) {
+        apply_catalog(e, j, &e->global_badges, &e->global_badges_loaded, &e->global_badges_loading);
+    } else if (j->kind == CHANNEL_BADGES) {
+        apply_catalog(e, j, &e->channel_badges, &e->channel_badges_loaded, &e->channel_badges_loading);
     } else {
         cached *c = map_get(&e->cache, j->key);
         c->job = NULL;
@@ -663,7 +780,7 @@ tw_emote *tw_emotes_twitch(tw_emotes *e, const char *id) {
     // "default" serves a GIF for animated emotes and a PNG otherwise.
     snprintf(url, sizeof url, "https://static-cdn.jtvnw.net/emoticons/v2/%s/default/dark/%s", id,
              e->shared->target_height <= 28 ? "1.0" : "2.0");
-    emote = emote_new(id, "twitch:", id, url, 1, false);
+    emote = emote_new(id, "twitch:", id, url, 1, false, NULL);
     if (emote && !map_set(&e->twitch, emote->name, emote, NULL)) {
         free(emote);
         emote = NULL;
@@ -671,21 +788,27 @@ tw_emote *tw_emotes_twitch(tw_emotes *e, const char *id) {
     return emote;
 }
 
+tw_emote *tw_emotes_badge(tw_emotes *e, const char *badge) {
+    if (!badge || !valid_badge(badge)) return NULL;
+    tw_emote *emote = map_get(&e->channel_badges, badge);
+    return emote ? emote : map_get(&e->global_badges, badge);
+}
+
 bool tw_emote_zero_width(const tw_emote *emote) { return emote && emote->zero_width; }
+const char *tw_emote_title(const tw_emote *emote) { return emote ? emote->title : ""; }
 double tw_emote_aspect(const tw_emote *emote) { return emote ? emote->aspect : 1; }
 
 static void request_image(tw_emotes *e, const tw_emote *emote) {
     shared *s = e->shared;
     size_t size = strlen(emote->key) + 1;
     cached *c = calloc(1, sizeof *c + size);
-    job *j = job_new(IMAGE, emote->url), *dropped = NULL;
+    job *j = image_job(e, emote), *dropped = NULL;
     if (!c || !j) {
         free(c);
         free(j);
         return;
     }
     j->key = memcpy(c->key, emote->key, size);
-    j->wanted = ++e->use;
 
     AcquireSRWLockExclusive(&s->lock);
     if (s->queued >= MAX_QUEUED_IMAGES) {
@@ -725,10 +848,9 @@ static void restore_animation(tw_emotes *e, const tw_emote *emote, cached *c, UL
             needed -= tw_image_bytes(&other->image);
     }
     if (needed > e->cache_limit) return;
-    job *j = job_new(IMAGE,emote->url);
+    job *j = image_job(e,emote);
     if (!j) return;
     j->key = c->key;
-    j->wanted = ++e->use;
     if (enqueue(e->shared,j)) c->job = j;
 }
 
